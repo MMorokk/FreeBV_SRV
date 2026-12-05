@@ -11,7 +11,7 @@ authors.workspace = true
 [dependencies]
 freebv-api.workspace = true
 blake3 = "1"
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "http2", "rustls-no-provider"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "query", "http2", "rustls-no-provider"] }
 rustls = "0.23"
 rustls-platform-verifier = "0.7"
 serde.workspace = true

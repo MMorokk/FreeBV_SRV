@@ -12,6 +12,7 @@
 pub mod admin;
 pub mod auth;
 pub mod blob;
+pub mod device;
 pub mod error;
 pub mod info;
 pub mod join;

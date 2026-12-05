@@ -1,0 +1,324 @@
+//! Devices: list, read, add, change and delete. See `freebv_api::device`.
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::Json;
+use freebv_api::device::{
+    self, DeviceInfo, DeviceList, DeviceQuery, DeviceSummary, Id, SaveDevice, Visibility,
+};
+use freebv_api::perm::builtin;
+use freebv_api::settings::{AllowedContent, Settings};
+use freebv_api::ErrorCode;
+
+use crate::app::{AppState, MaybeUser, User};
+use crate::db::{self, DeviceRow};
+use crate::error::{AppError, AppResult};
+
+const DEFAULT_LIST: u32 = 50;
+
+/// Who is reading: a user with `content.read`, or `None` for someone not
+/// signed in on a public server that allows anonymous reading.
+pub async fn reader(st: &AppState, u: Option<User>) -> AppResult<Option<User>> {
+    match u {
+        Some(u) => {
+            u.require(builtin::READ)?;
+            Ok(Some(u))
+        }
+        None => {
+            let s = st.db.run(|c| db::settings(c)).await?;
+            if anonymous_ok(&s) {
+                Ok(None)
+            } else {
+                Err(AppError::unauthenticated())
+            }
+        }
+    }
+}
+
+pub fn anonymous_ok(s: &Settings) -> bool {
+    s.join_mode.is_public() && s.anonymous_read
+}
+
+fn is_owner(u: Option<&User>, row: &DeviceRow) -> bool {
+    matches!((u, &row.owner_id), (Some(u), Some(o)) if u.id() == o)
+}
+
+fn can_see(u: Option<&User>, row: &DeviceRow) -> bool {
+    row.visibility != Visibility::Private || is_owner(u, row)
+}
+
+fn can_edit(u: &User, row: &DeviceRow) -> bool {
+    is_owner(Some(u), row) || (u.can(builtin::MODERATE) && row.visibility != Visibility::Private)
+}
+
+fn info(u: Option<&User>, row: DeviceRow) -> DeviceInfo {
+    let can_edit = u.is_some_and(|u| can_edit(u, &row));
+    DeviceInfo {
+        device: row.device,
+        visibility: row.visibility,
+        owner: row.owner_name,
+        can_edit,
+    }
+}
+
+/// Ids are ULIDs; anything else can't exist.
+fn parse_id(s: &str) -> AppResult<String> {
+    s.parse::<Id>()
+        .map(|i| i.to_string())
+        .map_err(|_| AppError::not_found())
+}
+
+async fn load(st: &AppState, id: String) -> AppResult<Option<DeviceRow>> {
+    Ok(st.db.run(move |c| db::device(c, &id)).await?)
+}
+
+pub async fn list(
+    State(st): State<AppState>,
+    MaybeUser(u): MaybeUser,
+    Query(q): Query<DeviceQuery>,
+) -> AppResult<Json<DeviceList>> {
+    let u = reader(&st, u).await?;
+    if q.mine && u.is_none() {
+        return Err(AppError::unauthenticated());
+    }
+    let words: Vec<String> =
+        q.q.as_deref()
+            .unwrap_or("")
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+    if words.len() > 8 || words.iter().any(|w| w.chars().count() > 64) {
+        return Err(AppError::bad("search: at most 8 words of 64 characters"));
+    }
+    let after = match q.cursor.as_deref() {
+        None => None,
+        Some(c) => {
+            let (t, id) = c
+                .split_once(':')
+                .ok_or_else(|| AppError::bad("bad cursor"))?;
+            let t: i64 = t.parse().map_err(|_| AppError::bad("bad cursor"))?;
+            let id = id
+                .parse::<Id>()
+                .map_err(|_| AppError::bad("bad cursor"))?
+                .to_string();
+            Some((t, id))
+        }
+    };
+    let limit = q.limit.unwrap_or(DEFAULT_LIST).clamp(1, device::MAX_LIST);
+    let viewer = u.as_ref().map(|u| u.id().to_owned());
+    let mine = q.mine;
+    let mut rows = st
+        .db
+        .run(move |c| db::list_devices(c, viewer.as_deref(), mine, &words, after, limit + 1))
+        .await?;
+    let next = if rows.len() > limit as usize {
+        rows.truncate(limit as usize);
+        rows.last()
+            .map(|r| format!("{}:{}", r.device.meta.updated_ms, r.device.id))
+    } else {
+        None
+    };
+    Ok(Json(DeviceList {
+        devices: rows
+            .iter()
+            .map(|r| DeviceSummary::of(&r.device, r.visibility, &r.owner_name))
+            .collect(),
+        next,
+    }))
+}
+
+pub async fn get(
+    State(st): State<AppState>,
+    MaybeUser(u): MaybeUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<DeviceInfo>> {
+    let u = reader(&st, u).await?;
+    let row = load(&st, parse_id(&id)?)
+        .await?
+        .filter(|r| can_see(u.as_ref(), r))
+        .ok_or_else(AppError::not_found)?;
+    Ok(Json(info(u.as_ref(), row)))
+}
+
+/// Checks a device about to be saved by `u` and fills in what the server
+/// decides: file sizes, author, times.
+async fn prepare(
+    st: &AppState,
+    u: &User,
+    req: &mut SaveDevice,
+    old: Option<&DeviceRow>,
+) -> AppResult<()> {
+    if req.visibility == Visibility::Private {
+        u.require(builtin::PRIVATE_FILES)?;
+    } else {
+        u.require(builtin::UPLOAD)?;
+    }
+    device::validate(&req.device).map_err(AppError::bad)?;
+    let uid = u.id().to_owned();
+    let hashes: Vec<_> = req.device.files.iter().map(|f| f.blob).collect();
+    let old_files: Vec<_> = old
+        .map(|o| o.device.files.iter().map(|f| f.blob).collect())
+        .unwrap_or_default();
+    let (settings, sizes) = st
+        .db
+        .run(move |c| {
+            let mut sizes = Vec::with_capacity(hashes.len());
+            for h in &hashes {
+                let readable = old_files.contains(h) || db::can_read_blob(c, h, &uid)?;
+                let row = if readable { db::blob(c, h)? } else { None };
+                sizes.push(row.map(|r| r.size));
+            }
+            Ok((db::settings(c)?, sizes))
+        })
+        .await?;
+    if req.visibility == Visibility::Private && !settings.private_files_enabled {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "this server does not keep private files",
+        ));
+    }
+    let open_only = settings.allowed_content == AllowedContent::OpenLicencesOnly
+        && req.visibility != Visibility::Private;
+    for (f, size) in req.device.files.iter_mut().zip(sizes) {
+        // Same answer for "not uploaded" and "not yours".
+        let Some(size) = size else {
+            return Err(AppError::bad(format!(
+                "file {} ({}) is not on the server; upload it first",
+                f.name, f.blob
+            )));
+        };
+        f.size = size;
+        if open_only && !f.licence.is_open() {
+            return Err(AppError::new(
+                ErrorCode::Forbidden,
+                format!(
+                    "this server only takes openly licensed files; {} is {}",
+                    f.name,
+                    f.licence.label()
+                ),
+            ));
+        }
+    }
+    let now = freebv_api::freebv_proto::now_ms();
+    let meta = &mut req.device.meta;
+    match old {
+        Some(o) => {
+            meta.author = o.owner_name.clone();
+            meta.created_ms = o.device.meta.created_ms;
+            meta.updated_ms = now.max(o.device.meta.updated_ms + 1);
+        }
+        None => {
+            meta.author = u.row.username.clone();
+            meta.created_ms = now;
+            meta.updated_ms = now;
+        }
+    }
+    meta.deleted_ms = None;
+    Ok(())
+}
+
+pub async fn create(
+    State(st): State<AppState>,
+    u: User,
+    Json(mut req): Json<SaveDevice>,
+) -> AppResult<(StatusCode, Json<DeviceInfo>)> {
+    prepare(&st, &u, &mut req, None).await?;
+    let uid = u.id().to_owned();
+    let id = req.device.id.to_string();
+    let detail = format!("{} ({})", req.device.name, req.visibility.as_str());
+    let saved = req.clone();
+    let created = st
+        .db
+        .run(move |c| {
+            // The insert and the check share one connection; SQLite's
+            // primary key makes a race end in an error, not a double.
+            if db::device(c, &id)?.is_some() {
+                return Ok(false);
+            }
+            db::put_device(c, &saved.device, saved.visibility, Some(&uid))?;
+            db::audit(c, Some(&uid), "device.create", &id, &detail)?;
+            Ok(true)
+        })
+        .await?;
+    if !created {
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            "a device with this id is already on the server",
+        ));
+    }
+    let row = DeviceRow {
+        device: req.device,
+        visibility: req.visibility,
+        owner_id: Some(u.id().to_owned()),
+        owner_name: u.row.username.clone(),
+    };
+    Ok((StatusCode::CREATED, Json(info(Some(&u), row))))
+}
+
+pub async fn update(
+    State(st): State<AppState>,
+    u: User,
+    Path(id): Path<String>,
+    Json(mut req): Json<SaveDevice>,
+) -> AppResult<Json<DeviceInfo>> {
+    let id = parse_id(&id)?;
+    if req.device.id.to_string() != id {
+        return Err(AppError::bad("the device id does not match the address"));
+    }
+    u.require(builtin::READ)?;
+    let old = load(&st, id.clone())
+        .await?
+        .filter(|r| can_see(Some(&u), r))
+        .ok_or_else(AppError::not_found)?;
+    if !can_edit(&u, &old) {
+        return Err(AppError::forbidden());
+    }
+    prepare(&st, &u, &mut req, Some(&old)).await?;
+    let uid = u.id().to_owned();
+    let owner = old.owner_id.clone();
+    let detail = format!(
+        "{} ({} -> {})",
+        req.device.name,
+        old.visibility.as_str(),
+        req.visibility.as_str()
+    );
+    let saved = req.clone();
+    st.db
+        .run(move |c| {
+            db::put_device(c, &saved.device, saved.visibility, owner.as_deref())?;
+            db::audit(c, Some(&uid), "device.update", &id, &detail)
+        })
+        .await?;
+    let row = DeviceRow {
+        device: req.device,
+        visibility: req.visibility,
+        owner_id: old.owner_id,
+        owner_name: old.owner_name,
+    };
+    Ok(Json(info(Some(&u), row)))
+}
+
+pub async fn delete(
+    State(st): State<AppState>,
+    u: User,
+    Path(id): Path<String>,
+) -> AppResult<StatusCode> {
+    let id = parse_id(&id)?;
+    u.require(builtin::READ)?;
+    let old = load(&st, id.clone())
+        .await?
+        .filter(|r| can_see(Some(&u), r))
+        .ok_or_else(AppError::not_found)?;
+    if !can_edit(&u, &old) {
+        return Err(AppError::forbidden());
+    }
+    let uid = u.id().to_owned();
+    let name = old.device.name;
+    st.db
+        .run(move |c| {
+            db::delete_device(c, &id)?;
+            db::audit(c, Some(&uid), "device.delete", &id, &name)
+        })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}

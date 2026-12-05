@@ -522,21 +522,49 @@ pub async fn put_blob(
     Ok((code, Json(BlobStored { hash, size })))
 }
 
+#[derive(Deserialize)]
+pub struct GetBlobQuery {
+    /// A device the file belongs to; grants access to files of unlisted
+    /// devices.
+    device: Option<String>,
+}
+
 pub async fn get_blob(
     State(st): State<AppState>,
     MaybeUser(u): MaybeUser,
     Path(hash): Path<String>,
+    Query(q): Query<GetBlobQuery>,
 ) -> AppResult<Response> {
     let hash = parse_hash(&hash)?;
     // Same answer for "missing" and "not yours", so ids can't be probed.
-    let Some(u) = u.filter(|u| u.can(builtin::READ)) else {
-        return Err(AppError::not_found());
+    let uid = match u {
+        Some(u) if u.can(builtin::READ) => Some(u.row.id.clone()),
+        Some(_) => return Err(AppError::not_found()),
+        None => None,
     };
-    let uid = u.row.id.clone();
+    let device = q
+        .device
+        .map(|d| d.parse::<freebv_api::device::Id>().map(|i| i.to_string()))
+        .transpose()
+        .map_err(|_| AppError::not_found())?;
     let row = st
         .db
         .run(move |c| {
-            if db::can_read_blob(c, &hash, &uid)? {
+            let ok = match &uid {
+                Some(uid) => db::can_read_blob(c, &hash, uid)?,
+                None => {
+                    if !crate::devices::anonymous_ok(&db::settings(c)?) {
+                        return Ok(None);
+                    }
+                    db::is_public_blob(c, &hash)?
+                }
+            };
+            let ok = ok
+                || match &device {
+                    Some(d) => db::blob_in_device(c, &hash, d, uid.as_deref())?,
+                    None => false,
+                };
+            if ok {
                 db::blob(c, &hash)
             } else {
                 Ok(None)

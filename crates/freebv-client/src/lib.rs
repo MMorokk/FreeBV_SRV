@@ -29,6 +29,7 @@ use freebv_api::auth::{
     TwoFactorSecret,
 };
 use freebv_api::blob::{self, BlobStored, Encoding, MissingRequest, MissingResponse};
+use freebv_api::device::{DeviceInfo, DeviceList, DeviceQuery, Id, SaveDevice};
 use freebv_api::info::ServerInfo;
 use freebv_api::join::{
     CreateInvite, Invite, InviteCreated, JoinRequest, JoinState, JoinStatus, JoinStatusRequest,
@@ -449,7 +450,23 @@ impl Client {
     /// Downloads a blob into `dest`: unpacks it with a limit of `max_size`
     /// bytes, checks its hash, and only then moves it into place.
     pub fn download(&self, hash: &BlobHash, dest: &Path, max_size: u64) -> Result<u64> {
-        let res = check(self.send(self.req(Method::GET, &format!("/blobs/{hash}")))?)?;
+        self.download_from(hash, None, dest, max_size)
+    }
+
+    /// Like [`Client::download`], naming the device the file belongs to.
+    /// Needed for files of unlisted devices.
+    pub fn download_from(
+        &self,
+        hash: &BlobHash,
+        device: Option<&Id>,
+        dest: &Path,
+        max_size: u64,
+    ) -> Result<u64> {
+        let path = match device {
+            Some(d) => format!("/blobs/{hash}?device={d}"),
+            None => format!("/blobs/{hash}"),
+        };
+        let res = check(self.send(self.req(Method::GET, &path))?)?;
         let header = |n: &str| {
             res.headers()
                 .get(n)
@@ -533,6 +550,28 @@ impl Client {
     pub fn storage_move(&self, target: &StorageTarget) -> Result<StorageMove> {
         self.call(Method::POST, "/admin/storage/move", target)
     }
+    // ---- devices ----
+
+    /// Devices the caller may see, newest change first. Pass the reply's
+    /// `next` as `cursor` for the next page.
+    pub fn devices(&self, q: &DeviceQuery) -> Result<DeviceList> {
+        parse(self.send(self.req(Method::GET, "/devices").query(q))?)
+    }
+    pub fn device(&self, id: &Id) -> Result<DeviceInfo> {
+        self.get(&format!("/devices/{id}"))
+    }
+    /// Adds a device. Every file must be on the server already (see
+    /// [`Client::missing`] and [`Client::upload_file`]).
+    pub fn create_device(&self, d: &SaveDevice) -> Result<DeviceInfo> {
+        self.call(Method::POST, "/devices", d)
+    }
+    pub fn update_device(&self, d: &SaveDevice) -> Result<DeviceInfo> {
+        self.call(Method::PUT, &format!("/devices/{}", d.device.id), d)
+    }
+    pub fn delete_device(&self, id: &Id) -> Result<()> {
+        check(self.send(self.req(Method::DELETE, &format!("/devices/{id}")))?).map(drop)
+    }
+
     pub fn storage_cancel(&self) -> Result<()> {
         check(self.send(self.req(Method::POST, "/admin/storage/cancel"))?).map(drop)
     }
