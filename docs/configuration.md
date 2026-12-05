@@ -15,7 +15,11 @@ data_dir = "data"            # database, files, certificate (FREEBV_DATA_DIR, --
 # key = "privkey.pem"
 # names = ["shop.lan"]
 
-[storage]                    # see storage.md; default is data_dir/blobs
+# [tls.acme]                 # free Let's Encrypt certificate, see https.md
+# domains = ["boards.example.com"]
+# email = "you@example.com"
+
+# [storage]                  # see storage.md; default is data_dir/blobs
 # kind = "local"
 # path = "/srv/freebv-blobs"
 ```
@@ -26,7 +30,7 @@ data_dir = "data"            # database, files, certificate (FREEBV_DATA_DIR, --
 | --- | --- |
 | `freebv-srv` or `freebv-srv serve` | Runs the server |
 | `freebv-srv setup-token` | Prints a new one-time setup token while there are no users |
-| `freebv-srv fingerprint` | Prints the certificate fingerprint |
+| `freebv-srv fingerprint` | Prints the certificate fingerprint (none with Let's Encrypt) |
 | `freebv-srv reset-two-factor <user>` | Turns off two-factor sign-in for someone locked out |
 | `freebv-srv --help` | Everything else |
 

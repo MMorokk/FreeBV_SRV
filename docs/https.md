@@ -21,10 +21,52 @@ names = ["shop.lan", "192.168.1.20"]
 fingerprint, not the name.) Delete `data/tls/` and restart to make a new
 certificate; everyone then has to confirm the new fingerprint.
 
+## Let's Encrypt, built in
+
+On a server with a domain name, the server can get a free certificate from
+Let's Encrypt by itself and renew it before it runs out. FreeBV then trusts
+it like a browser would, with no fingerprint to compare.
+
+```toml
+[tls.acme]
+domains = ["boards.example.com"]
+email = "you@example.com"     # optional, for expiry warnings from Let's Encrypt
+```
+
+What it needs:
+
+- The domain's DNS points at this server.
+- The server is reachable from the internet on **port 443** under that
+  name. Either set `listen = "0.0.0.0:443"`, or forward port 443 on your
+  router or firewall (or `docker run -p 443:8443`) to the server's port.
+  Let's Encrypt checks the domain by connecting to port 443 (the TLS-ALPN-01
+  check), so no plain-HTTP port is ever opened.
+
+The certificate and the Let's Encrypt account key are kept in
+`data/tls/acme/` (readable only by the server's user) and reused after a
+restart. Progress and errors are in the server log; a failed attempt is
+retried with a growing delay. Until the first certificate arrives, HTTPS
+connections fail.
+
+To try a setup without running into Let's Encrypt's rate limits, add
+`staging = true`. Staging certificates are not trusted by FreeBV, so remove
+it (and delete `data/tls/acme/`) once it works.
+
+A private ACME server (for example step-ca) works too:
+
+```toml
+[tls.acme]
+domains = ["boards.shop.lan"]
+directory = "https://ca.shop.lan/acme/acme/directory"
+ca = "/etc/freebv-srv/root_ca.crt"   # CA of the ACME server's own HTTPS
+```
+
+`[tls.acme]` can't be combined with `cert` and `key`.
+
 ## Your own certificate
 
-If you have a certificate from Let's Encrypt or another CA, point the server
-at it and FreeBV will trust it without a fingerprint check:
+If you have a certificate from another CA, or one managed by certbot, point
+the server at it and FreeBV will trust it without a fingerprint check:
 
 ```toml
 [tls]
@@ -32,8 +74,7 @@ cert = "/etc/letsencrypt/live/boards.example.com/fullchain.pem"
 key  = "/etc/letsencrypt/live/boards.example.com/privkey.pem"
 ```
 
-Restart the server after the certificate is renewed. Built-in automatic
-Let's Encrypt certificates are planned.
+Restart the server after the certificate is renewed.
 
 ## Behind a reverse proxy
 

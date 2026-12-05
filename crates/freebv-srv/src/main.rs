@@ -97,7 +97,11 @@ fn run() -> Res {
         }
         Cmd::Fingerprint => {
             let t = tls::load(&cfg.tls, &cfg.data_dir)?;
-            println!("{}", t.fingerprint);
+            if t.acme.is_some() {
+                println!("this server uses a Let's Encrypt certificate; FreeBV checks it like a browser does, no fingerprint needed");
+            } else {
+                println!("{}", t.fingerprint);
+            }
             Ok(())
         }
     }
@@ -114,7 +118,14 @@ async fn serve(cfg: Config) -> Res {
     }
     let storage_cfg = saved.unwrap_or_else(|| cfg.storage());
     let storage = Storage::open(&storage_cfg, cfg.tmp_dir())?;
-    let tls = tls::load(&cfg.tls, &cfg.data_dir)?;
+    let mut tls = tls::load(&cfg.tls, &cfg.data_dir)?;
+    if let Some(acme) = tls.acme.take() {
+        tracing::info!(
+            "Let's Encrypt: getting a certificate for {}; this server must be reachable on port 443 under that name",
+            cfg.tls.acme.as_ref().map(|a| a.domains.join(", ")).unwrap_or_default()
+        );
+        tokio::spawn(tls::run_acme(acme, |_| {}));
+    }
     {
         let c = db.conn()?;
         db::audit(&c, None, "server.start", env!("CARGO_PKG_VERSION"), "")?;
@@ -137,15 +148,17 @@ async fn serve(cfg: Config) -> Res {
     tokio::spawn(compressor(state.clone()));
     let listener = tokio::net::TcpListener::bind(cfg.listen).await?;
     tracing::info!("listening on https://{}", cfg.listen);
-    tracing::info!(
-        "certificate SHA-256 {}{}",
-        tls.fingerprint,
-        if tls.self_signed {
-            " (self-signed)"
-        } else {
-            ""
-        }
-    );
+    if !tls.fingerprint.is_empty() {
+        tracing::info!(
+            "certificate SHA-256 {}{}",
+            tls.fingerprint,
+            if tls.self_signed {
+                " (self-signed)"
+            } else {
+                ""
+            }
+        );
+    }
     let shutdown = async {
         let _ = tokio::signal::ctrl_c().await;
         tracing::info!("shutting down");

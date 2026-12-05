@@ -1,4 +1,5 @@
-//! TLS: the operator's certificate, or a self-signed one made on first start.
+//! TLS: the operator's certificate, a free Let's Encrypt one fetched and
+//! renewed by the server itself, or a self-signed one made on first start.
 //!
 //! FreeBV pins a self-signed server's certificate on first connect (like
 //! SSH), so the fingerprint printed here is what users compare.
@@ -11,7 +12,15 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig;
 use sha2::{Digest, Sha256};
 
-use crate::config::TlsConfig;
+use futures::StreamExt;
+use rustls_acme::caches::DirCache;
+use rustls_acme::AcmeState;
+
+use crate::config::{AcmeConfig, TlsConfig};
+
+/// The ALPN protocol of a TLS-ALPN-01 check (RFC 8737). A connection that
+/// negotiates it is only a certificate check and gets no HTTP.
+pub const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
 
 #[derive(Debug, thiserror::Error)]
 pub enum TlsError {
@@ -28,8 +37,35 @@ pub enum TlsError {
 /// The TLS setup and the SHA-256 fingerprint of the leaf certificate.
 pub struct Tls {
     pub config: Arc<ServerConfig>,
+    /// Empty with Let's Encrypt: the certificate changes on every renewal,
+    /// and clients check it against the system's trusted CAs instead.
     pub fingerprint: String,
     pub self_signed: bool,
+    /// With `[tls.acme]`: gets and renews the certificate. Run it with
+    /// [`run_acme`] for as long as the server runs.
+    pub acme: Option<Acme>,
+}
+
+/// Certificate ordering and renewal for `[tls.acme]`.
+pub struct Acme {
+    state: AcmeState<std::io::Error>,
+}
+
+impl std::fmt::Debug for Acme {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Acme")
+    }
+}
+
+/// One step of getting a certificate, for logs and tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcmeEvent {
+    /// A certificate saved earlier is in use.
+    LoadedSaved,
+    /// A new certificate was issued and is in use.
+    Issued,
+    /// Something failed; it is retried with a growing delay.
+    Failed(String),
 }
 
 /// SHA-256 of a certificate, as `AB:CD:…`.
@@ -42,6 +78,15 @@ pub fn fingerprint(cert: &CertificateDer<'_>) -> String {
 }
 
 pub fn load(cfg: &TlsConfig, data_dir: &Path) -> Result<Tls, TlsError> {
+    if let Some(acme) = &cfg.acme {
+        if cfg.cert.is_some() || cfg.key.is_some() {
+            return Err(TlsError::File(
+                PathBuf::from("tls"),
+                "set either [tls.acme] or cert and key, not both".into(),
+            ));
+        }
+        return load_acme(acme, data_dir);
+    }
     let (cert, key, self_signed) = match (&cfg.cert, &cfg.key) {
         (Some(c), Some(k)) => (c.clone(), k.clone(), false),
         (None, None) => {
@@ -76,7 +121,101 @@ pub fn load(cfg: &TlsConfig, data_dir: &Path) -> Result<Tls, TlsError> {
         config: Arc::new(sc),
         fingerprint: fp,
         self_signed,
+        acme: None,
     })
+}
+
+fn load_acme(cfg: &AcmeConfig, data_dir: &Path) -> Result<Tls, TlsError> {
+    let bad = |m: String| TlsError::File(PathBuf::from("tls.acme"), m);
+    if cfg.domains.is_empty() {
+        return Err(bad("list at least one domain".into()));
+    }
+    for d in &cfg.domains {
+        let ok = !d.is_empty()
+            && d.len() <= 253
+            && d.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+            && d.parse::<std::net::IpAddr>().is_err();
+        if !ok {
+            return Err(bad(format!("{d:?} is not a domain name")));
+        }
+    }
+    let mut ac = match &cfg.ca {
+        None => rustls_acme::AcmeConfig::new(&cfg.domains),
+        Some(ca) => {
+            let mut roots = rustls::RootCertStore::empty();
+            for c in CertificateDer::pem_file_iter(ca)
+                .map_err(|e| TlsError::File(ca.clone(), e.to_string()))?
+            {
+                let c = c.map_err(|e| TlsError::File(ca.clone(), e.to_string()))?;
+                roots.add(c)?;
+            }
+            let client = rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            rustls_acme::AcmeConfig::new_with_client_config(&cfg.domains, Arc::new(client))
+        }
+    };
+    ac = match &cfg.directory {
+        Some(url) => {
+            if !url.starts_with("https://") {
+                return Err(bad("directory must be an https:// URL".into()));
+            }
+            ac.directory(url)
+        }
+        None => ac.directory_lets_encrypt(!cfg.staging),
+    };
+    if let Some(email) = &cfg.email {
+        if !email.contains('@') || email.contains(char::is_whitespace) {
+            return Err(bad(format!("{email:?} is not an email address")));
+        }
+        ac = ac.contact_push(format!("mailto:{email}"));
+    }
+    let dir = data_dir.join("tls").join("acme");
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let state = ac.cache(DirCache::new(dir)).state();
+    let mut sc = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        .with_no_client_auth()
+        .with_cert_resolver(state.resolver());
+    sc.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec(), ACME_TLS_ALPN.to_vec()];
+    Ok(Tls {
+        config: Arc::new(sc),
+        fingerprint: String::new(),
+        self_signed: false,
+        acme: Some(Acme { state }),
+    })
+}
+
+/// Gets the certificate, then renews it before it expires, forever. Each
+/// step is logged and passed to `on_event`.
+pub async fn run_acme(acme: Acme, mut on_event: impl FnMut(AcmeEvent)) {
+    let mut state = acme.state;
+    while let Some(ev) = state.next().await {
+        let ev = match ev {
+            Ok(rustls_acme::EventOk::DeployedCachedCert) => {
+                tracing::info!("Let's Encrypt: using the saved certificate");
+                AcmeEvent::LoadedSaved
+            }
+            Ok(rustls_acme::EventOk::DeployedNewCert) => {
+                tracing::info!("Let's Encrypt: new certificate in use");
+                AcmeEvent::Issued
+            }
+            Ok(other) => {
+                tracing::debug!("Let's Encrypt: {other:?}");
+                continue;
+            }
+            Err(e) => {
+                tracing::error!("Let's Encrypt: {e}");
+                AcmeEvent::Failed(e.to_string())
+            }
+        };
+        on_event(ev);
+    }
 }
 
 fn generate(dir: &Path, cert: &Path, key: &Path, extra: &[String]) -> Result<(), TlsError> {

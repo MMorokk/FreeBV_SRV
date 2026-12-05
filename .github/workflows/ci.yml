@@ -50,6 +50,26 @@ jobs:
           FREEBV_REQUIRE_S3: "1"
         run: cargo test -p freebv-srv --test storage --test storage_move --locked s3
 
+  acme:
+    name: Let's Encrypt against Pebble
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Pebble is Let's Encrypt's own test ACME server. Pinned by checksum.
+      - name: Get Pebble
+        run: |
+          curl -sSfL -o /tmp/pebble.tgz https://github.com/letsencrypt/pebble/releases/download/v2.10.0/pebble-linux-amd64.tar.gz
+          echo "09c193bb9543623822557779391afcb5a1adeda92cf7df48101804cc4cbf9b1c  /tmp/pebble.tgz" | sha256sum -c -
+          tar -xzf /tmp/pebble.tgz -C /tmp
+          chmod +x /tmp/pebble-linux-amd64/linux/amd64/pebble
+      - name: Test
+        env:
+          FREEBV_TEST_PEBBLE: /tmp/pebble-linux-amd64/linux/amd64/pebble
+          FREEBV_REQUIRE_PEBBLE: "1"
+        run: cargo test -p freebv-srv --test acme --locked
+
   docker:
     name: Docker image smoke test
     runs-on: ubuntu-latest
