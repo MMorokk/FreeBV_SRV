@@ -10,6 +10,29 @@ authors.workspace = true
 
 [dependencies]
 freebv-api.workspace = true
+blake3 = "1"
+bytes = "1"
+futures = "0.3"
+object_store = { version = "0.14", default-features = false, features = ["aws", "fs"] }
+r2d2 = "0.8"
+r2d2_sqlite = { version = "0.38", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+thiserror.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "sync", "time"] }
+tracing = "0.1"
+zstd = "0.13"
+
+[dev-dependencies]
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+proptest = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "blobs"
+harness = false

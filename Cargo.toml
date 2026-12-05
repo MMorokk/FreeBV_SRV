@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0-alpha.1"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.95"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/MMorokk/FreeBV_SRV"
 authors = ["FreeBV contributors"]
