@@ -1,0 +1,15 @@
+[package]
+name = "freebv-client"
+description = "Client for FreeBV_SRV, used by the FreeBV app."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+freebv-api.workspace = true
+
+[lints]
+workspace = true

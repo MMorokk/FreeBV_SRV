@@ -1,0 +1,15 @@
+[package]
+name = "freebv-srv"
+description = "FreeBV_SRV: a self-hosted library of boardviews, schematics and repair notes for FreeBV."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+freebv-api.workspace = true
+
+[lints]
+workspace = true
