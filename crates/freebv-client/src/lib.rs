@@ -36,6 +36,7 @@ use freebv_api::join::{
 };
 use freebv_api::perm::Role;
 use freebv_api::settings::Settings;
+use freebv_api::storage::{StorageMove, StorageStatus, StorageTarget};
 use freebv_api::{ApiError, BlobHash, ErrorCode};
 use reqwest::blocking::{RequestBuilder, Response};
 use reqwest::Method;
@@ -518,6 +519,22 @@ impl Client {
     }
     pub fn update_user(&self, id: &str, u: &UpdateUser) -> Result<UserSummary> {
         self.call(Method::PATCH, &format!("/admin/users/{id}"), u)
+    }
+    /// Where files are kept, and the latest move. Needs `admin.storage`.
+    pub fn storage(&self) -> Result<StorageStatus> {
+        self.get("/admin/storage")
+    }
+    /// Writes, reads back and deletes a small test file at `target`.
+    pub fn storage_test(&self, target: &StorageTarget) -> Result<()> {
+        check(self.send(self.req(Method::POST, "/admin/storage/test").json(target))?).map(drop)
+    }
+    /// Starts moving every file to `target` in the background; follow it
+    /// with [`Self::storage`].
+    pub fn storage_move(&self, target: &StorageTarget) -> Result<StorageMove> {
+        self.call(Method::POST, "/admin/storage/move", target)
+    }
+    pub fn storage_cancel(&self) -> Result<()> {
+        check(self.send(self.req(Method::POST, "/admin/storage/cancel"))?).map(drop)
     }
     pub fn audit(&self, before: Option<i64>, limit: u32) -> Result<Vec<AuditEntry>> {
         let mut q = format!("/admin/audit?limit={limit}");

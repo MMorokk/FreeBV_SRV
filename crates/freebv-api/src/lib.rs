@@ -17,6 +17,7 @@ pub mod info;
 pub mod join;
 pub mod perm;
 pub mod settings;
+pub mod storage;
 
 pub use error::{ApiError, ErrorCode};
 pub use freebv_proto;

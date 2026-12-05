@@ -18,8 +18,8 @@ use tower_http::timeout::TimeoutLayer;
 use crate::auth::{token_hash, PasswordPool};
 use crate::db::{self, Db, UserRow};
 use crate::error::{AppError, AppResult};
-use crate::storage::Storage;
-use crate::{join, routes};
+use crate::storage::{Storage, StorageConfig};
+use crate::{join, routes, storage_move};
 
 /// Largest JSON request body.
 pub const JSON_LIMIT: usize = 1 << 20;
@@ -38,6 +38,13 @@ pub struct Inner {
     pub login_by_name: DefaultKeyedRateLimiter<String>,
     /// Wakes the background compressor after an upload.
     pub compress_wake: tokio::sync::Notify,
+    /// The server's data folder; storage moved to a local folder goes here.
+    pub data_dir: std::path::PathBuf,
+    /// Where files are kept now, and whether that was chosen in the app.
+    pub storage_cfg: std::sync::Mutex<(StorageConfig, bool)>,
+    /// The latest storage move since start.
+    pub storage_move: std::sync::Mutex<Option<freebv_api::storage::StorageMove>>,
+    pub move_cancel: std::sync::atomic::AtomicBool,
 }
 
 impl std::ops::Deref for AppState {
@@ -48,7 +55,23 @@ impl std::ops::Deref for AppState {
 }
 
 impl AppState {
+    /// For tests: the data folder is the parent of the spool folder.
     pub fn new(db: Db, storage: Storage) -> Self {
+        let tmp = storage.tmp_dir().to_path_buf();
+        let data_dir = tmp.parent().map(|p| p.to_path_buf()).unwrap_or(tmp);
+        let cfg = StorageConfig::Local {
+            path: data_dir.join("blobs"),
+        };
+        Self::with_storage(db, storage, data_dir, cfg, false)
+    }
+
+    pub fn with_storage(
+        db: Db,
+        storage: Storage,
+        data_dir: std::path::PathBuf,
+        storage_cfg: StorageConfig,
+        chosen_in_app: bool,
+    ) -> Self {
         let threads = std::thread::available_parallelism()
             .map(|n| n.get() / 2)
             .unwrap_or(1);
@@ -60,6 +83,10 @@ impl AppState {
             login_by_ip: RateLimiter::keyed(per_min(20)),
             login_by_name: RateLimiter::keyed(per_min(6)),
             compress_wake: tokio::sync::Notify::new(),
+            data_dir,
+            storage_cfg: std::sync::Mutex::new((storage_cfg, chosen_in_app)),
+            storage_move: std::sync::Mutex::new(None),
+            move_cancel: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 }
@@ -243,6 +270,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/admin/users/{id}", patch(routes::update_user))
         .route("/admin/audit", get(routes::get_audit))
+        .route("/admin/storage", get(storage_move::status))
+        .route("/admin/storage/test", post(storage_move::test))
+        .route("/admin/storage/move", post(storage_move::start))
+        .route("/admin/storage/cancel", post(storage_move::cancel))
         .layer(DefaultBodyLimit::max(JSON_LIMIT))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,

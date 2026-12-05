@@ -36,7 +36,31 @@ Keep the config file readable only by the server's user
 written to the log.
 
 Files are sent through the server to FreeBV, so the bucket stays private.
-Moving existing files between disk and a bucket from the admin panel is
-planned; until then, copy the `blobs/` folder into the bucket with any S3
-tool (for example `rclone copy data/blobs remote:my-freebv/blobs`) before
-switching.
+
+## Moving files to another place
+
+You can move every file between the server's disk and a bucket (or between
+two folders, or two buckets) from the FreeBV app, while the server keeps
+running: **Servers > your server > Admin… > Storage**. It needs the
+`admin.storage` permission and two-factor sign-in.
+
+1. Choose **A folder on the server** (a name inside the data folder, such
+   as `blobs-2027`) or **An S3-compatible bucket** (the same fields as
+   above), then click **Check**. The server writes, reads back and deletes
+   a small test file there.
+2. Click **Move files**. The server copies every file and reads each copy
+   back to check its BLAKE3 hash. Files uploaded during the move go to
+   both places, so none are missed. The panel shows the progress.
+3. When every file is checked, the server switches to the new place. The
+   old copies are **not** deleted: delete them yourself once you are happy
+   (for example `rm -r data/blobs`).
+
+**Cancel** stops a move at any point, and the server keeps using the old
+place. A move that fails, for example because the bucket went away, does
+the same and shows why.
+
+The new place is saved in the database and from then on wins over
+`[storage]` in the config file; the server logs a warning if both are set.
+For a bucket, that means its key is stored in `freebv-srv.db`, which you
+should back up and keep private like the config file. The key is never
+shown in the app or written to the log.

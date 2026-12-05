@@ -40,13 +40,34 @@ impl T {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::memory().unwrap();
         let store = Arc::new(object_store::memory::InMemory::new());
-        let storage = Storage::with_store(store, dir.path()).unwrap();
+        // Spool in <dir>/tmp, so the data folder is <dir>.
+        let storage = Storage::with_store(store, dir.path().join("tmp")).unwrap();
         let state = AppState::new(db, storage);
         Self {
             app: router(state.clone()),
             state,
             _dir: dir,
         }
+    }
+
+    /// Files on disk in `<data>/blobs`, like a fresh real server.
+    pub fn on_disk() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::memory().unwrap();
+        let cfg = freebv_srv::storage::StorageConfig::Local {
+            path: dir.path().join("blobs"),
+        };
+        let storage = Storage::open(&cfg, dir.path().join("tmp")).unwrap();
+        let state = AppState::with_storage(db, storage, dir.path().to_path_buf(), cfg, false);
+        Self {
+            app: router(state.clone()),
+            state,
+            _dir: dir,
+        }
+    }
+
+    pub fn data_dir(&self) -> &std::path::Path {
+        self._dir.path()
     }
 
     pub async fn send(&self, req: Request<Body>) -> Reply {

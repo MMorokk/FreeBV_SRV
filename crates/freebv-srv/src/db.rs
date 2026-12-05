@@ -389,6 +389,42 @@ pub fn blobs_to_compress(c: &Connection, limit: usize) -> Result<Vec<BlobRow>, D
         .collect()
 }
 
+/// Every stored blob, for moving storage.
+pub fn all_blobs(c: &Connection) -> Result<Vec<BlobRow>, DbError> {
+    let mut st = c.prepare("SELECT hash, size, stored_size, encoding FROM blobs")?;
+    let rows = st.query_map([], |r| {
+        Ok((
+            r.get::<_, Vec<u8>>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    let mut v = Vec::new();
+    for row in rows {
+        let (h, size, stored, enc) = row?;
+        let h: [u8; 32] = h
+            .try_into()
+            .map_err(|_| DbError::Corrupt("blob hash length".into()))?;
+        v.push(BlobRow {
+            hash: BlobHash::from_bytes(h),
+            size: size as u64,
+            stored_size: stored as u64,
+            encoding: Encoding::parse(&enc).ok_or_else(|| DbError::Corrupt(enc.clone()))?,
+        });
+    }
+    Ok(v)
+}
+
+/// Number of blobs and the bytes they take in storage.
+pub fn blob_totals(c: &Connection) -> Result<(u64, u64), DbError> {
+    Ok(c.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(stored_size), 0) FROM blobs",
+        [],
+        |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+    )?)
+}
+
 /// Records the compressor's result: `Some(stored_size)` means the zstd copy
 /// is now the one to serve.
 pub fn set_compressed(

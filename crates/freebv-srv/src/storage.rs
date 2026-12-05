@@ -13,7 +13,8 @@
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 
 use bytes::Bytes;
 use freebv_api::blob::Encoding;
@@ -127,17 +128,84 @@ pub struct Verified {
 }
 
 /// The blob store.
+///
+/// While files are being moved to a new place, every write and delete also
+/// goes to the new place (the mirror), so nothing added during the move is
+/// missed; reads stay on the current place until the switch.
 #[derive(Clone)]
 pub struct Storage {
-    store: Arc<dyn ObjectStore>,
+    stores: Arc<RwLock<Stores>>,
+    /// A write to the mirror failed: the move must not switch.
+    mirror_failed: Arc<AtomicBool>,
+    /// Writes hold it shared; the switch holds it alone, so no write can
+    /// land in the old place only.
+    gate: Arc<tokio::sync::RwLock<()>>,
     tmp: PathBuf,
+}
+
+struct Stores {
+    primary: Arc<dyn ObjectStore>,
+    mirror: Option<Arc<dyn ObjectStore>>,
 }
 
 impl fmt::Debug for Storage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Storage")
-            .field("store", &self.store.to_string())
+            .field("store", &self.primary().to_string())
             .finish()
+    }
+}
+
+/// Builds the object store a config describes.
+pub fn build_store(cfg: &StorageConfig) -> Result<Arc<dyn ObjectStore>, StorageError> {
+    Ok(match cfg {
+        StorageConfig::Local { path } => {
+            std::fs::create_dir_all(path)?;
+            Arc::new(object_store::local::LocalFileSystem::new_with_prefix(path)?)
+        }
+        StorageConfig::S3 {
+            endpoint,
+            bucket,
+            region,
+            access_key_id,
+            secret_access_key,
+            allow_http,
+            virtual_hosted_style,
+        } => {
+            let mut b = object_store::aws::AmazonS3Builder::new()
+                .with_bucket_name(bucket)
+                .with_region(region)
+                .with_access_key_id(access_key_id)
+                .with_secret_access_key(secret_access_key)
+                .with_allow_http(*allow_http)
+                .with_virtual_hosted_style_request(*virtual_hosted_style);
+            if !endpoint.is_empty() {
+                b = b.with_endpoint(endpoint);
+            }
+            Arc::new(b.build()?)
+        }
+    })
+}
+
+impl StorageConfig {
+    /// What the admin panel shows: never the keys.
+    pub fn info(&self) -> freebv_api::storage::StorageInfo {
+        match self {
+            Self::Local { path } => freebv_api::storage::StorageInfo {
+                kind: "local".into(),
+                location: path.display().to_string(),
+            },
+            Self::S3 {
+                endpoint, bucket, ..
+            } => freebv_api::storage::StorageInfo {
+                kind: "s3".into(),
+                location: if endpoint.is_empty() {
+                    format!("s3://{bucket}")
+                } else {
+                    format!("{}/{bucket}", endpoint.trim_end_matches('/'))
+                },
+            },
+        }
     }
 }
 
@@ -156,34 +224,7 @@ impl Storage {
     /// Opens the store described by `cfg`. `tmp` holds upload spool files and
     /// should be on the server's own disk.
     pub fn open(cfg: &StorageConfig, tmp: impl Into<PathBuf>) -> Result<Self, StorageError> {
-        let store: Arc<dyn ObjectStore> = match cfg {
-            StorageConfig::Local { path } => {
-                std::fs::create_dir_all(path)?;
-                Arc::new(object_store::local::LocalFileSystem::new_with_prefix(path)?)
-            }
-            StorageConfig::S3 {
-                endpoint,
-                bucket,
-                region,
-                access_key_id,
-                secret_access_key,
-                allow_http,
-                virtual_hosted_style,
-            } => {
-                let mut b = object_store::aws::AmazonS3Builder::new()
-                    .with_bucket_name(bucket)
-                    .with_region(region)
-                    .with_access_key_id(access_key_id)
-                    .with_secret_access_key(secret_access_key)
-                    .with_allow_http(*allow_http)
-                    .with_virtual_hosted_style_request(*virtual_hosted_style);
-                if !endpoint.is_empty() {
-                    b = b.with_endpoint(endpoint);
-                }
-                Arc::new(b.build()?)
-            }
-        };
-        Self::with_store(store, tmp)
+        Self::with_store(build_store(cfg)?, tmp)
     }
 
     /// Wraps any object store; used by tests with an in-memory store.
@@ -193,7 +234,78 @@ impl Storage {
     ) -> Result<Self, StorageError> {
         let tmp = tmp.into();
         std::fs::create_dir_all(&tmp)?;
-        Ok(Self { store, tmp })
+        Ok(Self {
+            stores: Arc::new(RwLock::new(Stores {
+                primary: store,
+                mirror: None,
+            })),
+            mirror_failed: Arc::new(AtomicBool::new(false)),
+            gate: Arc::new(tokio::sync::RwLock::new(())),
+            tmp,
+        })
+    }
+
+    /// The place reads come from.
+    pub fn primary(&self) -> Arc<dyn ObjectStore> {
+        self.stores
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .primary
+            .clone()
+    }
+
+    fn mirror(&self) -> Option<Arc<dyn ObjectStore>> {
+        self.stores
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .mirror
+            .clone()
+    }
+
+    /// Starts sending every write and delete to `to` as well.
+    pub fn begin_mirror(&self, to: Arc<dyn ObjectStore>) {
+        self.mirror_failed.store(false, Ordering::SeqCst);
+        self.stores
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .mirror = Some(to);
+    }
+
+    /// Stops mirroring without switching.
+    pub fn end_mirror(&self) {
+        self.stores
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .mirror = None;
+    }
+
+    /// Whether a move is copying files.
+    pub fn is_mirroring(&self) -> bool {
+        self.mirror().is_some()
+    }
+
+    /// Whether a mirrored write failed since [`Self::begin_mirror`].
+    pub fn mirror_failed(&self) -> bool {
+        self.mirror_failed.load(Ordering::SeqCst)
+    }
+
+    /// Makes the mirror the place reads and writes go. Returns false (and
+    /// changes nothing) if there is no mirror.
+    pub async fn switch_to_mirror(&self) -> bool {
+        let _writes = self.gate.write().await;
+        let mut g = self.stores.write().unwrap_or_else(|e| e.into_inner());
+        match g.mirror.take() {
+            Some(m) => {
+                g.primary = m;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The spool folder.
+    pub fn tmp_dir(&self) -> &Path {
+        &self.tmp
     }
 
     /// Receives an upload: spools `body` to disk (refusing more than
@@ -238,33 +350,14 @@ impl Storage {
     }
 
     async fn put_file(&self, at: &ObjPath, file: &Path, size: u64) -> Result<(), StorageError> {
-        let mut f = tokio::fs::File::open(file).await?;
-        if size <= PART_SIZE as u64 {
-            let mut buf = Vec::with_capacity(size as usize);
-            tokio::io::AsyncReadExt::read_to_end(&mut f, &mut buf).await?;
-            self.store.put(at, PutPayload::from(buf)).await?;
-            return Ok(());
-        }
-        let upload = self.store.put_multipart(at).await?;
-        let mut w = WriteMultipart::new_with_chunk_size(upload, PART_SIZE);
-        let mut buf = vec![0u8; PART_SIZE];
-        loop {
-            let read = tokio::io::AsyncReadExt::read(&mut f, &mut buf).await;
-            match read {
-                Ok(0) => break,
-                Ok(k) => {
-                    if let Err(e) = w.wait_for_capacity(4).await {
-                        return Err(e.into());
-                    }
-                    w.write(&buf[..k]);
-                }
-                Err(e) => {
-                    let _ = w.abort().await;
-                    return Err(e.into());
-                }
+        let _gate = self.gate.read().await;
+        put_file_to(&*self.primary(), at, file, size).await?;
+        if let Some(m) = self.mirror() {
+            if let Err(e) = put_file_to(&*m, at, file, size).await {
+                tracing::warn!("copy to the new storage failed: {e}");
+                self.mirror_failed.store(true, Ordering::SeqCst);
             }
         }
-        w.finish().await?;
         Ok(())
     }
 
@@ -274,7 +367,7 @@ impl Storage {
         hash: &BlobHash,
         enc: Encoding,
     ) -> Result<BoxStream<'static, Result<Bytes, StorageError>>, StorageError> {
-        match self.store.get(&key(hash, enc)).await {
+        match self.primary().get(&key(hash, enc)).await {
             Ok(r) => Ok(r
                 .into_stream()
                 .map(|c| c.map_err(StorageError::from))
@@ -286,7 +379,7 @@ impl Storage {
 
     /// Whether a blob is stored in this encoding.
     pub async fn exists(&self, hash: &BlobHash, enc: Encoding) -> Result<bool, StorageError> {
-        match self.store.head(&key(hash, enc)).await {
+        match self.primary().head(&key(hash, enc)).await {
             Ok(_) => Ok(true),
             Err(object_store::Error::NotFound { .. }) => Ok(false),
             Err(e) => Err(e.into()),
@@ -295,7 +388,17 @@ impl Storage {
 
     /// Deletes one stored copy. Deleting something already gone is fine.
     pub async fn delete(&self, hash: &BlobHash, enc: Encoding) -> Result<(), StorageError> {
-        match self.store.delete(&key(hash, enc)).await {
+        let _gate = self.gate.read().await;
+        if let Some(m) = self.mirror() {
+            match m.delete(&key(hash, enc)).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => {
+                    tracing::warn!("delete in the new storage failed: {e}");
+                    self.mirror_failed.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        match self.primary().delete(&key(hash, enc)).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(e.into()),
         }
@@ -341,6 +444,43 @@ impl Storage {
             .await?;
         Ok(Some(len))
     }
+}
+
+/// Writes a file to one store, in parts when it is large.
+pub async fn put_file_to(
+    store: &dyn ObjectStore,
+    at: &ObjPath,
+    file: &Path,
+    size: u64,
+) -> Result<(), StorageError> {
+    let mut f = tokio::fs::File::open(file).await?;
+    if size <= PART_SIZE as u64 {
+        let mut buf = Vec::with_capacity(size as usize);
+        tokio::io::AsyncReadExt::read_to_end(&mut f, &mut buf).await?;
+        store.put(at, PutPayload::from(buf)).await?;
+        return Ok(());
+    }
+    let upload = store.put_multipart(at).await?;
+    let mut w = WriteMultipart::new_with_chunk_size(upload, PART_SIZE);
+    let mut buf = vec![0u8; PART_SIZE];
+    loop {
+        let read = tokio::io::AsyncReadExt::read(&mut f, &mut buf).await;
+        match read {
+            Ok(0) => break,
+            Ok(k) => {
+                if let Err(e) = w.wait_for_capacity(4).await {
+                    return Err(e.into());
+                }
+                w.write(&buf[..k]);
+            }
+            Err(e) => {
+                let _ = w.abort().await;
+                return Err(e.into());
+            }
+        }
+    }
+    w.finish().await?;
+    Ok(())
 }
 
 /// Hashes a spooled upload, unpacking it first if it is zstd.

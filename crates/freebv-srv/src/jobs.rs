@@ -19,6 +19,10 @@ pub enum JobError {
 /// database switches to it, and only then is the uncompressed copy deleted,
 /// so a download started at any moment finds a copy to send.
 pub async fn compress_pending(db: &Db, storage: &Storage, batch: usize) -> Result<usize, JobError> {
+    // Wait while files are being moved to another place.
+    if storage.is_mirroring() {
+        return Ok(0);
+    }
     let todo = db.run(move |c| db::blobs_to_compress(c, batch)).await?;
     for b in &todo {
         if b.encoding != Encoding::Identity {
