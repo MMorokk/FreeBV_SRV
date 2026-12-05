@@ -25,6 +25,8 @@ rcgen = "0.14"
 rustls = "0.23"
 sha2 = "0.10"
 tokio-rustls = "0.26"
+# Let's Encrypt certificates (TLS-ALPN-01), with the same rustls and aws-lc.
+rustls-acme = { version = "0.15", default-features = false, features = ["aws-lc-rs", "webpki-roots"] }
 toml = "0.9"
 tower = { version = "0.5", features = ["util", "limit", "timeout"] }
 tower-http = { version = "0.6", features = ["limit", "timeout", "trace"] }

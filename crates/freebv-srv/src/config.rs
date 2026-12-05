@@ -37,6 +37,32 @@ pub struct TlsConfig {
     /// Extra host names and IP addresses for the self-signed certificate.
     #[serde(default)]
     pub names: Vec<String>,
+    /// Get and renew a certificate from Let's Encrypt automatically.
+    #[serde(default)]
+    pub acme: Option<AcmeConfig>,
+}
+
+/// `[tls.acme]`: a free, automatically renewed certificate. The server must
+/// be reachable from the internet on port 443 under every name in
+/// `domains` (TLS-ALPN-01 validation, no plain-HTTP port needed).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcmeConfig {
+    pub domains: Vec<String>,
+    /// For Let's Encrypt's expiry warnings. Optional.
+    #[serde(default)]
+    pub email: Option<String>,
+    /// Use Let's Encrypt's staging service, for trying out a setup without
+    /// hitting rate limits. Its certificates are not trusted by FreeBV.
+    #[serde(default)]
+    pub staging: bool,
+    /// Another ACME directory URL instead of Let's Encrypt.
+    #[serde(default)]
+    pub directory: Option<String>,
+    /// PEM file of the CA that signs `directory`'s own HTTPS certificate,
+    /// for a private ACME server. Not needed for Let's Encrypt.
+    #[serde(default)]
+    pub ca: Option<PathBuf>,
 }
 
 fn default_listen() -> SocketAddr {
@@ -114,5 +140,28 @@ mod tests {
         .unwrap();
         assert!(matches!(c.storage(), StorageConfig::S3 { .. }));
         assert!(toml::from_str::<Config>("lisen = \"x\"").is_err());
+    }
+
+    /// Every `toml` example in docs/ is a valid config file.
+    #[test]
+    fn docs_examples_parse() {
+        let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
+        let mut n = 0;
+        for e in std::fs::read_dir(&docs).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().is_none_or(|x| x != "md") {
+                continue;
+            }
+            // Windows checkouts may have CRLF line ends.
+            let text = std::fs::read_to_string(&p).unwrap().replace("\r\n", "\n");
+            for block in text.split("```toml\n").skip(1) {
+                let body = block.split("```").next().unwrap();
+                if let Err(e) = toml::from_str::<Config>(body) {
+                    panic!("{}: {e}\n{body}", p.display());
+                }
+                n += 1;
+            }
+        }
+        assert!(n >= 5, "found only {n} examples");
     }
 }
