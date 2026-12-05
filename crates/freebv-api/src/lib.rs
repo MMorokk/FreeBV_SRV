@@ -15,6 +15,7 @@ pub mod blob;
 pub mod error;
 pub mod hash;
 pub mod info;
+pub mod join;
 pub mod perm;
 pub mod settings;
 

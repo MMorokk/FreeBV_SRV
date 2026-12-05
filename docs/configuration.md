@@ -47,8 +47,24 @@ Defaults for a new server:
 | Bonus space per approved submission | 0 |
 | Role for new accounts | reader |
 | Sign out after unused for | 30 days |
+| Join questions | none |
+| Invites per person per 30 days (without unlimited invites) | 3 |
+| Accounts from members' invites wait for review | yes |
 
-Roles: **admin** (everything), **moderator** (review, moderate content,
-suspend and trust users, invite), **uploader** (publish, private files),
+## Join modes
+
+| Mode | Without an invite | With an invite |
+| --- | --- | --- |
+| Private | refused | account |
+| Public, invite only | refused | account |
+| Public with approval | a join request with answers to your questions, reviewed by admins or moderators | account |
+| Public, open | account | account |
+
+Invites from people who can't review join requests themselves can be set to
+create a join request instead of an account. Nobody can invite someone into
+a role with permissions they don't have themselves.
+
+Roles: **admin** (everything), **moderator** (review join requests and
+submissions, moderate content, suspend and trust users, invite), **uploader** (publish, private files),
 **reader** (browse, submit for review, private notes). Admins can change what
 each role may do and add their own roles.

@@ -39,7 +39,8 @@ pub fn now() -> i64 {
 
 /// Schema migrations, applied in order. `PRAGMA user_version` records how
 /// many have run. Never edit a released entry; add a new one.
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -108,7 +109,40 @@ CREATE TABLE audit (
     detail  TEXT NOT NULL DEFAULT ''
 ) STRICT;
 CREATE INDEX audit_at ON audit(at);
-"#];
+"#,
+    r#"
+CREATE TABLE invites (
+    id             TEXT PRIMARY KEY,
+    token_hash     BLOB NOT NULL UNIQUE,
+    created_by     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role           TEXT NOT NULL REFERENCES roles(name) ON UPDATE CASCADE,
+    uses_left      INTEGER NOT NULL,
+    expires        INTEGER NOT NULL,
+    created        INTEGER NOT NULL,
+    needs_approval INTEGER NOT NULL,
+    note           TEXT NOT NULL DEFAULT ''
+) STRICT;
+CREATE INDEX invites_by ON invites(created_by, created);
+
+CREATE TABLE join_requests (
+    id            TEXT PRIMARY KEY,
+    check_hash    BLOB NOT NULL UNIQUE,
+    username      TEXT NOT NULL,
+    password_hash TEXT NOT NULL,             -- cleared once decided
+    answers       TEXT NOT NULL,             -- JSON object
+    note          TEXT NOT NULL,
+    invited_by    TEXT REFERENCES users(id) ON DELETE SET NULL,
+    role          TEXT NOT NULL,
+    state         TEXT NOT NULL CHECK (state IN ('pending', 'approved', 'declined')),
+    message       TEXT NOT NULL DEFAULT '',
+    created       INTEGER NOT NULL,
+    decided       INTEGER,
+    decided_by    TEXT
+) STRICT;
+CREATE INDEX join_requests_state ON join_requests(state, created);
+CREATE INDEX join_requests_name ON join_requests(username) WHERE state = 'pending';
+"#,
+];
 
 /// The database.
 #[derive(Clone, Debug)]
@@ -191,6 +225,14 @@ impl Db {
                 "INSERT OR IGNORE INTO roles (name, permissions, builtin) VALUES (?1, ?2, 1)",
                 params![r.name, perms_json(&r)],
             )?;
+            // The admin role always holds every built-in permission, including
+            // ones added by a newer server version.
+            if r.name == freebv_api::perm::roles::ADMIN {
+                c.execute(
+                    "UPDATE roles SET permissions = ?2 WHERE name = ?1",
+                    params![r.name, perms_json(&r)],
+                )?;
+            }
         }
         let s = serde_json::to_string(&Settings::default())
             .map_err(|e| DbError::Corrupt(e.to_string()))?;
@@ -616,4 +658,213 @@ pub fn audit_entries(
         })?
         .collect::<Result<_, _>>()?;
     Ok(v)
+}
+
+// ---- invites and join requests ------------------------------------------
+
+use freebv_api::join::{Invite, JoinRequest, JoinState};
+
+fn invite_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Invite> {
+    Ok(Invite {
+        id: r.get(0)?,
+        created_by: r.get(1)?,
+        role: r.get(2)?,
+        uses_left: r.get::<_, i64>(3)? as u32,
+        expires: r.get(4)?,
+        created: r.get(5)?,
+        needs_approval: r.get::<_, i64>(6)? != 0,
+        note: r.get(7)?,
+    })
+}
+
+const INVITE_COLS: &str = "id, created_by, role, uses_left, expires, created, needs_approval, note";
+
+pub fn insert_invite(c: &Connection, inv: &Invite, token_hash: &[u8; 32]) -> Result<(), DbError> {
+    c.execute(
+        "INSERT INTO invites (id, token_hash, created_by, role, uses_left, expires, created,
+            needs_approval, note) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            inv.id,
+            token_hash.as_slice(),
+            inv.created_by,
+            inv.role,
+            inv.uses_left as i64,
+            inv.expires,
+            inv.created,
+            inv.needs_approval as i64,
+            inv.note
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn invite_by_token(c: &Connection, token_hash: &[u8; 32]) -> Result<Option<Invite>, DbError> {
+    Ok(c.query_row(
+        &format!("SELECT {INVITE_COLS} FROM invites WHERE token_hash = ?1"),
+        [token_hash.as_slice()],
+        invite_from_row,
+    )
+    .optional()?)
+}
+
+pub fn invite_by_id(c: &Connection, id: &str) -> Result<Option<Invite>, DbError> {
+    Ok(c.query_row(
+        &format!("SELECT {INVITE_COLS} FROM invites WHERE id = ?1"),
+        [id],
+        invite_from_row,
+    )
+    .optional()?)
+}
+
+/// Invites, newest first; only `creator`'s when given.
+pub fn invites(c: &Connection, creator: Option<&str>) -> Result<Vec<Invite>, DbError> {
+    let mut st = c.prepare(&format!(
+        "SELECT {INVITE_COLS} FROM invites WHERE ?1 IS NULL OR created_by = ?1 ORDER BY created DESC"
+    ))?;
+    let v = st
+        .query_map([creator], invite_from_row)?
+        .collect::<Result<_, _>>()?;
+    Ok(v)
+}
+
+pub fn invites_created_since(c: &Connection, user: &str, since: i64) -> Result<u64, DbError> {
+    Ok(c.query_row(
+        "SELECT COUNT(*) FROM invites WHERE created_by = ?1 AND created >= ?2",
+        params![user, since],
+        |r| r.get::<_, i64>(0),
+    )? as u64)
+}
+
+/// Uses one of an invite's uses. False if none are left.
+pub fn use_invite(c: &Connection, id: &str) -> Result<bool, DbError> {
+    Ok(c.execute(
+        "UPDATE invites SET uses_left = uses_left - 1 WHERE id = ?1 AND uses_left > 0",
+        [id],
+    )? == 1)
+}
+
+pub fn delete_invite(c: &Connection, id: &str) -> Result<(), DbError> {
+    c.execute("DELETE FROM invites WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+/// A pending join request with this username exists.
+pub fn username_pending(c: &Connection, name: &str) -> Result<bool, DbError> {
+    Ok(c.query_row(
+        "SELECT 1 FROM join_requests WHERE username = ?1 AND state = 'pending'",
+        [name],
+        |_| Ok(()),
+    )
+    .optional()?
+    .is_some())
+}
+
+/// Everything about a join request, including what the public type leaves out.
+#[derive(Debug, Clone)]
+pub struct JoinRow {
+    pub public: JoinRequest,
+    pub password_hash: String,
+    pub role: String,
+    pub message: String,
+}
+
+fn state_str(s: JoinState) -> &'static str {
+    match s {
+        JoinState::Pending => "pending",
+        JoinState::Approved => "approved",
+        JoinState::Declined => "declined",
+    }
+}
+
+fn parse_state(s: &str) -> JoinState {
+    match s {
+        "approved" => JoinState::Approved,
+        "declined" => JoinState::Declined,
+        _ => JoinState::Pending,
+    }
+}
+
+const JOIN_COLS: &str =
+    "id, username, answers, note, invited_by, state, created, password_hash, role, message";
+
+fn join_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<JoinRow> {
+    let answers: String = r.get(2)?;
+    Ok(JoinRow {
+        public: JoinRequest {
+            id: r.get(0)?,
+            username: r.get(1)?,
+            answers: serde_json::from_str(&answers).unwrap_or_default(),
+            note: r.get(3)?,
+            invited_by: r.get(4)?,
+            state: parse_state(&r.get::<_, String>(5)?),
+            created: r.get(6)?,
+        },
+        password_hash: r.get(7)?,
+        role: r.get(8)?,
+        message: r.get(9)?,
+    })
+}
+
+pub fn insert_join(c: &Connection, j: &JoinRow, check_hash: &[u8; 32]) -> Result<(), DbError> {
+    let answers =
+        serde_json::to_string(&j.public.answers).map_err(|e| DbError::Corrupt(e.to_string()))?;
+    c.execute(
+        "INSERT INTO join_requests (id, check_hash, username, password_hash, answers, note,
+            invited_by, role, state, created) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9)",
+        params![
+            j.public.id,
+            check_hash.as_slice(),
+            j.public.username,
+            j.password_hash,
+            answers,
+            j.public.note,
+            j.public.invited_by,
+            j.role,
+            j.public.created
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn join_by_check(c: &Connection, check_hash: &[u8; 32]) -> Result<Option<JoinRow>, DbError> {
+    Ok(c.query_row(
+        &format!("SELECT {JOIN_COLS} FROM join_requests WHERE check_hash = ?1"),
+        [check_hash.as_slice()],
+        join_from_row,
+    )
+    .optional()?)
+}
+
+pub fn join_by_id(c: &Connection, id: &str) -> Result<Option<JoinRow>, DbError> {
+    Ok(c.query_row(
+        &format!("SELECT {JOIN_COLS} FROM join_requests WHERE id = ?1"),
+        [id],
+        join_from_row,
+    )
+    .optional()?)
+}
+
+pub fn joins(c: &Connection, state: Option<JoinState>) -> Result<Vec<JoinRow>, DbError> {
+    let mut st = c.prepare(&format!(
+        "SELECT {JOIN_COLS} FROM join_requests WHERE ?1 IS NULL OR state = ?1 ORDER BY created LIMIT 500"
+    ))?;
+    let v = st
+        .query_map([state.map(state_str)], join_from_row)?
+        .collect::<Result<_, _>>()?;
+    Ok(v)
+}
+
+pub fn decide_join(
+    c: &Connection,
+    id: &str,
+    state: JoinState,
+    message: &str,
+    by: &str,
+) -> Result<(), DbError> {
+    c.execute(
+        "UPDATE join_requests SET state = ?2, message = ?3, decided = ?4, decided_by = ?5,
+            password_hash = '' WHERE id = ?1",
+        params![id, state_str(state), message, now(), by],
+    )?;
+    Ok(())
 }

@@ -9,6 +9,7 @@ pub mod config;
 pub mod db;
 pub mod error;
 pub mod jobs;
+pub mod join;
 pub mod routes;
 pub mod serve;
 pub mod setup;

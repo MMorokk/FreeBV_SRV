@@ -71,7 +71,11 @@ async fn me_for(st: &AppState, u: &User) -> AppResult<Me> {
     })
 }
 
-async fn start_session(st: &AppState, user: UserRow, device: String) -> AppResult<Session> {
+pub(crate) async fn start_session(
+    st: &AppState,
+    user: UserRow,
+    device: String,
+) -> AppResult<Session> {
     let token = new_token();
     let th = token_hash(&token);
     let uid = user.id.clone();

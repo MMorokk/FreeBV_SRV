@@ -8,7 +8,7 @@ use std::time::Duration;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts};
 use axum::http::request::Parts;
 use axum::http::{header, StatusCode};
-use axum::routing::{get, patch, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use axum::Router;
 use freebv_api::perm::Role;
 use freebv_api::ErrorCode;
@@ -18,8 +18,8 @@ use tower_http::timeout::TimeoutLayer;
 use crate::auth::{token_hash, PasswordPool};
 use crate::db::{self, Db, UserRow};
 use crate::error::{AppError, AppResult};
-use crate::routes;
 use crate::storage::Storage;
+use crate::{join, routes};
 
 /// Largest JSON request body.
 pub const JSON_LIMIT: usize = 1 << 20;
@@ -183,6 +183,15 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/login", post(routes::login))
         .route("/auth/logout", post(routes::logout))
         .route("/me", get(routes::me))
+        .route("/auth/signup", post(join::signup))
+        .route("/join-requests/status", post(join::join_status))
+        .route(
+            "/invites",
+            get(join::list_invites).post(join::create_invite),
+        )
+        .route("/invites/{id}", delete(join::delete_invite))
+        .route("/admin/join-requests", get(join::list_joins))
+        .route("/admin/join-requests/{id}", post(join::review_join))
         .route("/blobs/missing", post(routes::blobs_missing))
         .route(
             "/admin/settings",
