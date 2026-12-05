@@ -140,6 +140,15 @@ fn probe_pin_setup_upload_download() {
         .iter()
         .any(|e| e.action == "user.create"));
 
+    // Storage: status and a check of a folder (moves are tested in the
+    // server's own tests).
+    let stg = c.storage().unwrap();
+    assert_eq!(stg.blobs, 2);
+    c.storage_test(&freebv_api::storage::StorageTarget::Local {
+        folder: "blobs-check".into(),
+    })
+    .unwrap();
+
     // Invites and join requests.
     assert!(c.info().unwrap().join_questions.is_empty());
     st.join_mode = freebv_api::settings::JoinMode::PublicWithApproval;

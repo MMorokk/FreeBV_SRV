@@ -48,7 +48,7 @@ jobs:
         env:
           FREEBV_TEST_S3_ENDPOINT: http://127.0.0.1:9000
           FREEBV_REQUIRE_S3: "1"
-        run: cargo test -p freebv-srv --test storage --locked s3_
+        run: cargo test -p freebv-srv --test storage --test storage_move --locked s3
 
   docker:
     name: Docker image smoke test

@@ -105,7 +105,15 @@ fn run() -> Res {
 
 async fn serve(cfg: Config) -> Res {
     let db = Db::open(&cfg.db_path())?;
-    let storage = Storage::open(&cfg.storage(), cfg.tmp_dir())?;
+    // A place chosen in the app (by moving the files there) wins over the
+    // config file.
+    let saved = freebv_srv::storage_move::saved(&*db.conn()?)?;
+    let chosen_in_app = saved.is_some();
+    if chosen_in_app && cfg.storage.is_some() {
+        tracing::warn!("[storage] in the config file is ignored: the files were moved in the app");
+    }
+    let storage_cfg = saved.unwrap_or_else(|| cfg.storage());
+    let storage = Storage::open(&storage_cfg, cfg.tmp_dir())?;
     let tls = tls::load(&cfg.tls, &cfg.data_dir)?;
     {
         let c = db.conn()?;
@@ -119,7 +127,13 @@ async fn serve(cfg: Config) -> Res {
             println!();
         }
     }
-    let state = AppState::new(db.clone(), storage.clone());
+    let state = AppState::with_storage(
+        db.clone(),
+        storage.clone(),
+        cfg.data_dir.clone(),
+        storage_cfg,
+        chosen_in_app,
+    );
     tokio::spawn(compressor(state.clone()));
     let listener = tokio::net::TcpListener::bind(cfg.listen).await?;
     tracing::info!("listening on https://{}", cfg.listen);

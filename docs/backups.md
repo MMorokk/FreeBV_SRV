@@ -7,7 +7,7 @@ Everything is in the data directory (`/data` in Docker):
 | Path | What |
 | --- | --- |
 | `freebv-srv.db` (+ `-wal`, `-shm`) | Users, settings, roles, notes, the list of files |
-| `blobs/` | The files themselves (unless you use an S3 bucket) |
+| `blobs/` | The files themselves (unless you use an S3 bucket, or moved them to another folder in the app: back up that folder instead) |
 | `tls/` | The certificate; keep it so users don't see a fingerprint change |
 | `freebv-srv.toml` | Your config, if you made one |
 
