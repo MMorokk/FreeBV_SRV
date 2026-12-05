@@ -59,7 +59,7 @@ pub struct InviteCreated {
 }
 
 /// `POST /api/v1/auth/signup`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SignupRequest {
     pub username: String,
     pub password: String,

@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::settings::{AllowedContent, CommunityLink, JoinMode};
+use crate::settings::{AllowedContent, CommunityLink, JoinMode, JoinQuestion};
 
 /// Public description of a server. Readable without signing in, so it holds
 /// nothing private.
@@ -20,6 +20,10 @@ pub struct ServerInfo {
     pub community_links: Vec<CommunityLink>,
     /// The server has no admin yet and is waiting for its setup token.
     pub needs_setup: bool,
+    /// What people answer when asking to join. Only filled in on servers
+    /// that are public with approval.
+    #[serde(default)]
+    pub join_questions: Vec<JoinQuestion>,
     /// Optional features this server supports, such as `"s3"`. Lets newer
     /// apps and future plugins detect what they can use.
     #[serde(default)]

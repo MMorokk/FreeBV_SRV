@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use freebv_api::admin::CreateUser;
+use freebv_api::join::{CreateInvite, JoinState, SignupRequest, SignupResult};
 use freebv_client::{probe, Client, ClientError, Trust};
 use freebv_srv::app::{router, AppState};
 use freebv_srv::config::TlsConfig;
@@ -138,6 +139,64 @@ fn probe_pin_setup_upload_download() {
         .unwrap()
         .iter()
         .any(|e| e.action == "user.create"));
+
+    // Invites and join requests.
+    assert!(c.info().unwrap().join_questions.is_empty());
+    st.join_mode = freebv_api::settings::JoinMode::PublicWithApproval;
+    st.join_questions = vec![freebv_api::settings::JoinQuestion {
+        id: "shop".into(),
+        text: "Where do you repair boards?".into(),
+        required: false,
+        choices: Vec::new(),
+    }];
+    c.set_settings(&st).unwrap();
+    assert_eq!(c.info().unwrap().join_questions.len(), 1);
+    let inv = c
+        .create_invite(&CreateInvite {
+            uses: Some(1),
+            note: "for Ana".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(c.invites().unwrap().len(), 1);
+    let mut guest = Client::new(&s.addr, Trust::Pinned(s.fingerprint.clone())).unwrap();
+    let r = guest
+        .signup(&SignupRequest {
+            username: "ana_tech".into(),
+            password: "a long enough password".into(),
+            invite: Some(inv.token),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(matches!(r, SignupResult::Account(_)));
+    assert_eq!(guest.me().unwrap().username, "ana_tech");
+    assert_eq!(
+        c.invites().unwrap()[0].uses_left,
+        0,
+        "single-use invite is used up"
+    );
+
+    let mut stranger = Client::new(&s.addr, Trust::Pinned(s.fingerprint.clone())).unwrap();
+    let SignupResult::Pending { check_token } = stranger
+        .signup(&SignupRequest {
+            username: "stranger".into(),
+            password: "a long enough password".into(),
+            note: "I fix laptops".into(),
+            ..Default::default()
+        })
+        .unwrap()
+    else {
+        panic!("expected a join request")
+    };
+    assert!(stranger.token().is_none());
+    let pending = c.join_requests(None).unwrap();
+    assert_eq!(pending.len(), 1);
+    c.review_join(&pending[0].id, true, "welcome").unwrap();
+    let js = stranger.join_status(&check_token).unwrap();
+    assert_eq!(js.state, JoinState::Approved);
+    assert_eq!(c.join_requests(Some(JoinState::Approved)).unwrap().len(), 1);
+    let inv2 = c.create_invite(&CreateInvite::default()).unwrap();
+    c.delete_invite(&inv2.invite.id).unwrap();
 
     c.logout().unwrap();
     assert!(c.me().is_err());

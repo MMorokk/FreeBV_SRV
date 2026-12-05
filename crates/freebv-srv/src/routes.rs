@@ -13,7 +13,7 @@ use freebv_api::auth::{
 use freebv_api::blob::{self, BlobStored, Encoding, MissingRequest, MissingResponse};
 use freebv_api::info::ServerInfo;
 use freebv_api::perm::{builtin, roles, Permission, Role};
-use freebv_api::settings::Settings;
+use freebv_api::settings::{JoinMode, Settings};
 use freebv_api::{BlobHash, ErrorCode};
 use futures::TryStreamExt;
 use serde::Deserialize;
@@ -42,6 +42,11 @@ pub async fn info(State(st): State<AppState>) -> AppResult<Json<ServerInfo>> {
         rules: s.rules,
         community_links: s.community_links,
         needs_setup,
+        join_questions: if s.join_mode == JoinMode::PublicWithApproval {
+            s.join_questions
+        } else {
+            Vec::new()
+        },
         features: vec!["s3".to_owned(), "zstd".to_owned()],
         plugins: Vec::new(),
     }))

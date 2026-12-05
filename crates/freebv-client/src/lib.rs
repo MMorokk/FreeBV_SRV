@@ -30,6 +30,10 @@ use freebv_api::auth::{
 };
 use freebv_api::blob::{self, BlobStored, Encoding, MissingRequest, MissingResponse};
 use freebv_api::info::ServerInfo;
+use freebv_api::join::{
+    CreateInvite, Invite, InviteCreated, JoinRequest, JoinState, JoinStatus, JoinStatusRequest,
+    ReviewJoin, SignupRequest, SignupResult,
+};
 use freebv_api::perm::Role;
 use freebv_api::settings::Settings;
 use freebv_api::{ApiError, BlobHash, ErrorCode};
@@ -177,7 +181,8 @@ fn check(res: Response) -> Result<Response> {
 /// nothing.
 const COMPRESS_FROM: u64 = 4096;
 
-/// A connection to one server.
+/// A connection to one server. Cheap to clone; clones share connections.
+#[derive(Clone)]
 pub struct Client {
     base: String,
     http: reqwest::blocking::Client,
@@ -289,6 +294,58 @@ impl Client {
         )?;
         self.token = Some(s.token);
         Ok(s.user)
+    }
+
+    /// Creates an account, with an invite or answers to the server's join
+    /// questions. On [`SignupResult::Account`] this client is signed in; on
+    /// [`SignupResult::Pending`] keep the check token for [`Self::join_status`].
+    pub fn signup(&mut self, req: &SignupRequest) -> Result<SignupResult> {
+        let r: SignupResult = self.call(Method::POST, "/auth/signup", req)?;
+        if let SignupResult::Account(s) = &r {
+            self.token = Some(s.token.clone());
+        }
+        Ok(r)
+    }
+
+    /// How a pending join request went.
+    pub fn join_status(&self, check_token: &str) -> Result<JoinStatus> {
+        self.call(
+            Method::POST,
+            "/join-requests/status",
+            &JoinStatusRequest {
+                check_token: check_token.to_owned(),
+            },
+        )
+    }
+
+    // ---- invites and join requests ----
+
+    pub fn invites(&self) -> Result<Vec<Invite>> {
+        self.get("/invites")
+    }
+    pub fn create_invite(&self, req: &CreateInvite) -> Result<InviteCreated> {
+        self.call(Method::POST, "/invites", req)
+    }
+    pub fn delete_invite(&self, id: &str) -> Result<()> {
+        check(self.send(self.req(Method::DELETE, &format!("/invites/{id}")))?).map(drop)
+    }
+    /// Join requests in `state` (pending when `None`). Needs `moderation.review`.
+    pub fn join_requests(&self, state: Option<JoinState>) -> Result<Vec<JoinRequest>> {
+        match state {
+            None | Some(JoinState::Pending) => self.get("/admin/join-requests"),
+            Some(JoinState::Approved) => self.get("/admin/join-requests?state=approved"),
+            Some(JoinState::Declined) => self.get("/admin/join-requests?state=declined"),
+        }
+    }
+    pub fn review_join(&self, id: &str, approve: bool, message: &str) -> Result<JoinRequest> {
+        self.call(
+            Method::POST,
+            &format!("/admin/join-requests/{id}"),
+            &ReviewJoin {
+                approve,
+                message: message.to_owned(),
+            },
+        )
     }
 
     pub fn logout(&mut self) -> Result<()> {
