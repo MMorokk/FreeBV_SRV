@@ -13,13 +13,16 @@ pub mod admin;
 pub mod auth;
 pub mod blob;
 pub mod error;
-pub mod hash;
 pub mod info;
+pub mod join;
 pub mod perm;
 pub mod settings;
 
 pub use error::{ApiError, ErrorCode};
-pub use hash::BlobHash;
+pub use freebv_proto;
+/// File id: BLAKE3-256 of the original bytes, 64 lowercase hex characters.
+/// The same type the FreeBV app uses, from the shared `freebv-proto` crate.
+pub use freebv_proto::BlobId as BlobHash;
 
 /// Version of the HTTP API. Every route lives under `/api/v{API_VERSION}`.
 pub const API_VERSION: u32 = 1;

@@ -101,7 +101,34 @@ impl T {
             )
             .await;
         assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
-        r.json()["token"].as_str().unwrap().to_owned()
+        let token = r.json()["token"].as_str().unwrap().to_owned();
+        self.enable_2fa(&token).await;
+        token
+    }
+
+    /// Turns on two-factor sign-in for the token's user and returns the
+    /// secret. The session counts as freshly checked.
+    pub async fn enable_2fa(&self, token: &str) -> Vec<u8> {
+        let r = self
+            .call(
+                Method::POST,
+                "/me/two-factor/begin",
+                Some(token),
+                Some(json!({"password": PW})),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+        let secret = freebv_srv::totp::unbase32(r.json()["secret"].as_str().unwrap()).unwrap();
+        let r = self
+            .call(
+                Method::POST,
+                "/me/two-factor/enable",
+                Some(token),
+                Some(json!({"code": code(&secret, 0)})),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.json());
+        secret
     }
 
     /// Creates a user with `role` and returns (id, token).
@@ -157,4 +184,14 @@ impl T {
         }
         self.send(b.body(Body::from(body)).unwrap()).await
     }
+}
+
+/// The authenticator code for now, shifted by `steps` of 30 seconds.
+pub fn code(secret: &[u8], steps: i64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let step = (now / 30 + steps) as u64;
+    format!("{:06}", freebv_srv::totp::code_at(secret, step))
 }

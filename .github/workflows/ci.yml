@@ -129,21 +129,22 @@ jobs:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # Base and PR run back to back on the same machine.
-      - name: Benchmark main
+      # main and this PR run twice, alternating (main, PR, main, PR), on the
+      # same machine, and only the second pair is compared. A single
+      # back-to-back pair let the runner's warm-up show up as a >10% change
+      # on the disk-bound upload benchmark.
+      - name: Benchmark main and this PR, alternating
         run: |
-          git checkout -q ${{ github.event.pull_request.base.sha }}
-          if cargo bench --workspace --bench blobs --no-run 2>/dev/null; then
-            cargo bench --workspace --bench blobs -- --save-baseline main
-          else
-            echo "main has no benchmarks yet"; touch /tmp/no-base
+          base=${{ github.event.pull_request.base.sha }}
+          head=${{ github.sha }}
+          run() { cargo bench --workspace --bench blobs -- "$@"; }
+          git checkout -q "$base"
+          if ! cargo bench --workspace --bench blobs --no-run 2>/dev/null; then
+            echo "main has no benchmarks yet"
+            git checkout -q "$head"; run; exit 0
           fi
-      - name: Benchmark this PR
-        run: |
-          git checkout -q ${{ github.sha }}
-          if [ -f /tmp/no-base ]; then
-            cargo bench --workspace --bench blobs
-          else
-            cargo bench --workspace --bench blobs -- --baseline main
-            python3 scripts/bench-compare.py 0.10
-          fi
+          run --save-baseline warmup_main
+          git checkout -q "$head";  run --save-baseline warmup_pr
+          git checkout -q "$base";  run --save-baseline main
+          git checkout -q "$head";  run --baseline main
+          python3 scripts/bench-compare.py 0.10

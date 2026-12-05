@@ -21,6 +21,9 @@ pub enum ErrorCode {
     HashMismatch,
     RateLimited,
     SetupRequired,
+    /// Needs a fresh code from the authenticator app (or two-factor sign-in
+    /// turned on first, for admin work on servers that require it).
+    TwoFactorRequired,
     Internal,
     #[serde(other)]
     Other,

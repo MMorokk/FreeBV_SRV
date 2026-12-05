@@ -8,7 +8,7 @@ use std::time::Duration;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts};
 use axum::http::request::Parts;
 use axum::http::{header, StatusCode};
-use axum::routing::{get, patch, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use axum::Router;
 use freebv_api::perm::Role;
 use freebv_api::ErrorCode;
@@ -18,8 +18,8 @@ use tower_http::timeout::TimeoutLayer;
 use crate::auth::{token_hash, PasswordPool};
 use crate::db::{self, Db, UserRow};
 use crate::error::{AppError, AppResult};
-use crate::routes;
 use crate::storage::Storage;
+use crate::{join, routes};
 
 /// Largest JSON request body.
 pub const JSON_LIMIT: usize = 1 << 20;
@@ -86,7 +86,12 @@ pub struct User {
     pub row: UserRow,
     pub role: Role,
     pub token_hash: [u8; 32],
+    /// When a two-factor code was last checked on this session.
+    pub mfa_at: Option<i64>,
 }
+
+/// How long a two-factor check covers admin work.
+pub const ADMIN_MFA_SECS: i64 = 12 * 3600;
 
 impl User {
     pub fn id(&self) -> &str {
@@ -103,6 +108,31 @@ impl User {
         } else {
             Err(AppError::forbidden())
         }
+    }
+
+    /// For admin work: the permission, plus a two-factor check in the last
+    /// 12 hours. Users with two-factor sign-in off are refused when the
+    /// server requires it for admins.
+    pub async fn require_admin(&self, st: &AppState, perm: &str) -> AppResult<()> {
+        self.require(perm)?;
+        if self.row.totp_enabled {
+            let fresh = self.mfa_at.is_some_and(|t| db::now() - t <= ADMIN_MFA_SECS);
+            return if fresh {
+                Ok(())
+            } else {
+                Err(AppError::new(
+                    ErrorCode::TwoFactorRequired,
+                    "enter a code from your authenticator app to continue",
+                ))
+            };
+        }
+        if st.db.run(|c| db::settings(c)).await?.admin_two_factor {
+            return Err(AppError::new(
+                ErrorCode::TwoFactorRequired,
+                "this server needs two-factor sign-in for admin work; turn it on first",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -123,7 +153,7 @@ impl FromRequestParts<AppState> for User {
         let found = st
             .db
             .run(move |c| {
-                let Some((user, last_used)) = db::session(c, &th)? else {
+                let Some((user, last_used, mfa_at)) = db::session(c, &th)? else {
                     return Ok(None);
                 };
                 let idle = db::settings(c)?.session_idle_secs as i64;
@@ -143,6 +173,7 @@ impl FromRequestParts<AppState> for User {
                     row: user,
                     role,
                     token_hash: th,
+                    mfa_at,
                 }))
             })
             .await?;
@@ -183,6 +214,19 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/login", post(routes::login))
         .route("/auth/logout", post(routes::logout))
         .route("/me", get(routes::me))
+        .route("/me/two-factor/begin", post(routes::two_factor_begin))
+        .route("/me/two-factor/enable", post(routes::two_factor_enable))
+        .route("/me/two-factor/disable", post(routes::two_factor_disable))
+        .route("/auth/two-factor", post(routes::two_factor_check))
+        .route("/auth/signup", post(join::signup))
+        .route("/join-requests/status", post(join::join_status))
+        .route(
+            "/invites",
+            get(join::list_invites).post(join::create_invite),
+        )
+        .route("/invites/{id}", delete(join::delete_invite))
+        .route("/admin/join-requests", get(join::list_joins))
+        .route("/admin/join-requests/{id}", post(join::review_join))
         .route("/blobs/missing", post(routes::blobs_missing))
         .route(
             "/admin/settings",

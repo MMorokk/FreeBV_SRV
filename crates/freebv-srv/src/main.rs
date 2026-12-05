@@ -37,6 +37,9 @@ enum Cmd {
     SetupToken,
     /// Show the TLS certificate fingerprint FreeBV will ask you to confirm.
     Fingerprint,
+    /// Turn off two-factor sign-in for a user who lost their authenticator,
+    /// for example the only admin. Signs them out everywhere.
+    ResetTwoFactor { username: String },
 }
 
 fn main() -> std::process::ExitCode {
@@ -76,6 +79,20 @@ fn run() -> Res {
                 Some(t) => println!("{t}"),
                 None => println!("setup is done: this server already has users"),
             }
+            Ok(())
+        }
+        Cmd::ResetTwoFactor { username } => {
+            let db = Db::open(&cfg.db_path())?;
+            let c = db.conn()?;
+            let Some(u) = db::user_by_name(&c, &username)? else {
+                return Err(format!("no user called {username}").into());
+            };
+            db::set_totp(&c, &u.id, None, false)?;
+            db::delete_user_sessions(&c, &u.id)?;
+            db::audit(&c, None, "cli.reset_two_factor", &u.id, &username)?;
+            println!(
+                "two-factor sign-in is off for {username}; they can sign in with their password"
+            );
             Ok(())
         }
         Cmd::Fingerprint => {

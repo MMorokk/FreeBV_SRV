@@ -102,6 +102,56 @@ pub struct Settings {
     pub default_role: String,
     /// Session lifetime without use, seconds.
     pub session_idle_secs: u64,
+    /// Questions people answer when asking to join (public with approval).
+    pub join_questions: Vec<JoinQuestion>,
+    /// Invites a person without the `users.invite_unlimited` permission may
+    /// create per 30 days. 0 means no limit.
+    pub invites_per_month: u32,
+    /// Accounts made from invites created by people without
+    /// `moderation.review` wait for review before they can sign in.
+    pub user_invites_need_approval: bool,
+    /// Admin work (settings, roles, users, audit log) needs two-factor
+    /// sign-in, checked again every 12 hours.
+    pub admin_two_factor: bool,
+}
+
+/// A question shown to people asking to join.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinQuestion {
+    /// Stable id so answers survive the question being reworded.
+    pub id: String,
+    pub text: String,
+    #[serde(default)]
+    pub required: bool,
+    /// Empty: free text. Otherwise the answer must be one of these.
+    #[serde(default)]
+    pub choices: Vec<String>,
+}
+
+impl JoinQuestion {
+    fn is_valid(&self) -> bool {
+        let id_ok = (1..=32).contains(&self.id.len())
+            && self
+                .id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-');
+        let text_ok = !self.text.trim().is_empty() && self.text.chars().count() <= 500;
+        let choices_ok = self.choices.len() <= 20
+            && self
+                .choices
+                .iter()
+                .all(|c| !c.trim().is_empty() && c.chars().count() <= 100);
+        id_ok && text_ok && choices_ok
+    }
+
+    /// Checks one answer. `None` means not answered.
+    pub fn accepts(&self, answer: Option<&str>) -> bool {
+        match answer.map(str::trim).filter(|a| !a.is_empty()) {
+            None => !self.required,
+            Some(a) if self.choices.is_empty() => a.chars().count() <= 2000,
+            Some(a) => self.choices.iter().any(|c| c == a),
+        }
+    }
 }
 
 impl Default for Settings {
@@ -122,6 +172,10 @@ impl Default for Settings {
             submission_bonus: 0,
             default_role: crate::perm::roles::READER.to_owned(),
             session_idle_secs: 30 * 24 * 3600,
+            join_questions: Vec::new(),
+            invites_per_month: 3,
+            user_invites_need_approval: true,
+            admin_two_factor: true,
         }
     }
 }
@@ -161,6 +215,18 @@ impl Settings {
         }
         if self.default_role.is_empty() {
             return bad("default_role", "must name a role");
+        }
+        if self.join_questions.len() > 20 || !self.join_questions.iter().all(JoinQuestion::is_valid)
+        {
+            return bad(
+                "join_questions",
+                "up to 20 questions, each with a short id and text",
+            );
+        }
+        let mut ids: Vec<&str> = self.join_questions.iter().map(|q| q.id.as_str()).collect();
+        ids.sort_unstable();
+        if ids.windows(2).any(|w| w[0] == w[1]) {
+            return bad("join_questions", "question ids must be different");
         }
         if !(300..=365 * 24 * 3600).contains(&self.session_idle_secs) {
             return bad("session_idle_secs", "between 5 minutes and a year");

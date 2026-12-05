@@ -143,7 +143,7 @@ impl fmt::Debug for Storage {
 
 /// Object key for a blob in a given encoding.
 pub fn key(hash: &BlobHash, enc: Encoding) -> ObjPath {
-    let h = hash.to_hex();
+    let h = hash.to_string();
     let ext = match enc {
         Encoding::Identity => "",
         Encoding::Zstd => ".zst",

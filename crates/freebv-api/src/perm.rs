@@ -92,8 +92,11 @@ pub mod builtin {
     pub const MODERATE: &str = "moderation.content";
     /// Suspend users and mark trusted users.
     pub const MODERATE_USERS: &str = "moderation.users";
-    /// Invite people to the server.
+    /// Invite people to the server, within the monthly limit.
     pub const INVITE: &str = "users.invite";
+    /// Invite without the monthly limit, choose the new account's role, and
+    /// skip review of invited accounts.
+    pub const INVITE_UNLIMITED: &str = "users.invite_unlimited";
     /// Create, edit and delete users and change their roles.
     pub const MANAGE_USERS: &str = "admin.users";
     /// Edit roles and their permissions.
@@ -115,6 +118,7 @@ pub mod builtin {
         MODERATE,
         MODERATE_USERS,
         INVITE,
+        INVITE_UNLIMITED,
         MANAGE_USERS,
         MANAGE_ROLES,
         MANAGE_SETTINGS,

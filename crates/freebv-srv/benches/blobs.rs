@@ -45,7 +45,8 @@ fn benches(c: &mut Criterion) {
 
     let mut g = c.benchmark_group("blob");
     g.throughput(Throughput::Bytes(data.len() as u64));
-    g.sample_size(20);
+    g.sample_size(30);
+    g.measurement_time(std::time::Duration::from_secs(8));
     g.bench_function("hash_5mb", |b| b.iter(|| hash_bytes(&data)));
     g.bench_function("receive_identity_5mb", |b| {
         b.iter(|| {
