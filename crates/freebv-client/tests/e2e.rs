@@ -141,8 +141,16 @@ fn probe_pin_setup_upload_download() {
         .any(|e| e.action == "user.create"));
 
     // Invites and join requests.
+    assert!(c.info().unwrap().join_questions.is_empty());
     st.join_mode = freebv_api::settings::JoinMode::PublicWithApproval;
+    st.join_questions = vec![freebv_api::settings::JoinQuestion {
+        id: "shop".into(),
+        text: "Where do you repair boards?".into(),
+        required: false,
+        choices: Vec::new(),
+    }];
     c.set_settings(&st).unwrap();
+    assert_eq!(c.info().unwrap().join_questions.len(), 1);
     let inv = c
         .create_invite(&CreateInvite {
             uses: Some(1),
