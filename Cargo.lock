@@ -798,7 +798,20 @@ dependencies = [
 name = "freebv-client"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "blake3",
  "freebv-api",
+ "freebv-srv",
+ "object_store",
+ "reqwest",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "zstd",
 ]
 
 [[package]]
@@ -2164,6 +2177,7 @@ checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "h2",
@@ -2181,6 +2195,8 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rustls-platform-verifier",
+ "serde",
+ "serde_json",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",

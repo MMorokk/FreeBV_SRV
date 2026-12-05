@@ -1,9 +1,517 @@
 //! Client side of the FreeBV server protocol.
 //!
-//! The FreeBV app uses this crate to talk to FreeBV_SRV over HTTPS. It
-//! checks every downloaded file against its BLAKE3 hash and unpacks
-//! compressed files with a hard size limit.
+//! The FreeBV app uses this crate to talk to FreeBV_SRV over HTTPS. The API
+//! is blocking, so the app calls it from a worker thread and its UI thread
+//! never waits on the network.
+//!
+//! Trust works like SSH for self-signed servers: [`probe`] shows the
+//! certificate fingerprint, the user confirms it once, and from then on the
+//! app connects with [`Trust::Pinned`] and refuses any other certificate.
+//! Servers with a certificate from a public CA (Let's Encrypt and so on)
+//! use [`Trust::System`].
+//!
+//! Every downloaded file is unpacked with a hard size limit and checked
+//! against its BLAKE3 hash before it is written where the caller asked.
 
 #![forbid(unsafe_code)]
 
+mod tls;
+
+use std::fs::File;
+use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
+use std::path::Path;
+use std::time::Duration;
+
 pub use freebv_api as api;
+use freebv_api::admin::{AuditEntry, CreateUser, RoleUpdate, UpdateUser, UserSummary};
+use freebv_api::auth::{LoginRequest, Me, Session, SetupRequest};
+use freebv_api::blob::{self, BlobStored, Encoding, MissingRequest, MissingResponse};
+use freebv_api::info::ServerInfo;
+use freebv_api::perm::Role;
+use freebv_api::settings::Settings;
+use freebv_api::{ApiError, BlobHash, ErrorCode};
+use reqwest::blocking::{RequestBuilder, Response};
+use reqwest::Method;
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+
+pub use tls::fingerprint;
+
+/// How the server's certificate is checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Trust {
+    /// A certificate from a CA the operating system trusts.
+    System,
+    /// Exactly this certificate, by SHA-256 fingerprint (`AB:CD:…`, case and
+    /// separators ignored). For self-signed servers.
+    Pinned(String),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    #[error("{0} is not a valid server address; use host:port or https://host:port")]
+    Address(String),
+    #[error("the server answered: {0}")]
+    Api(ApiError),
+    #[error("the server's certificate does not match the one you confirmed")]
+    CertificateChanged,
+    #[error("network: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("the server sent a file that does not match its hash")]
+    HashMismatch,
+    #[error("the file is larger than the limit of {0} bytes")]
+    TooLarge(u64),
+    #[error("the server sent something unexpected: {0}")]
+    Protocol(String),
+    #[error("TLS setup: {0}")]
+    Tls(#[from] rustls::Error),
+    #[error("i/o: {0}")]
+    Io(#[from] io::Error),
+}
+
+impl ClientError {
+    /// The server's error code, if it sent one.
+    pub fn code(&self) -> Option<ErrorCode> {
+        match self {
+            Self::Api(e) => Some(e.code),
+            _ => None,
+        }
+    }
+}
+
+pub type Result<T, E = ClientError> = std::result::Result<T, E>;
+
+/// Normalises `host:port` or `https://host:port[/]` to `https://host:port`.
+/// Plain `http://` is refused: FreeBV servers only speak HTTPS.
+pub fn normalise_address(addr: &str) -> Result<String> {
+    let a = addr.trim();
+    let a = a.strip_suffix('/').unwrap_or(a);
+    let rest = if let Some(r) = a.strip_prefix("https://") {
+        r
+    } else if a.contains("://") {
+        return Err(ClientError::Address(addr.to_owned()));
+    } else {
+        a
+    };
+    let ok = !rest.is_empty()
+        && !rest.contains(['/', '?', '#', '@', ' '])
+        && rest.chars().all(|c| c.is_ascii_graphic());
+    if !ok {
+        return Err(ClientError::Address(addr.to_owned()));
+    }
+    let has_port = rest.rsplit_once(':').is_some_and(|(h, p)| {
+        !h.is_empty() && p.parse::<u16>().is_ok() && (!h.contains(':') || h.ends_with(']'))
+    });
+    // A colon outside a bracketed IPv6 address must start a valid port.
+    let bare_host_ok = !rest.contains(':') || (rest.starts_with('[') && rest.ends_with(']'));
+    if !has_port && !bare_host_ok {
+        return Err(ClientError::Address(addr.to_owned()));
+    }
+    Ok(if has_port {
+        format!("https://{rest}")
+    } else {
+        format!("https://{rest}:8443")
+    })
+}
+
+/// What a first contact with a server shows the user before they trust it.
+#[derive(Debug, Clone)]
+pub struct Probe {
+    pub address: String,
+    /// SHA-256 of the server's certificate, `AB:CD:…`.
+    pub fingerprint: String,
+    /// The certificate is valid under the system's CAs; no pin is needed.
+    pub publicly_trusted: bool,
+    pub info: ServerInfo,
+}
+
+/// Connects without trusting the certificate, records it, and reads only the
+/// public `/info`. Nothing secret is sent.
+pub fn probe(addr: &str) -> Result<Probe> {
+    let address = normalise_address(addr)?;
+    let (cfg, seen) = tls::recording_config()?;
+    let http = build_http(cfg)?;
+    let info: ServerInfo = parse(http.get(format!("{address}/api/v1/info")).send()?)?;
+    let (fingerprint, publicly_trusted) = seen
+        .get()
+        .ok_or_else(|| ClientError::Protocol("no certificate".into()))?;
+    Ok(Probe {
+        address,
+        fingerprint,
+        publicly_trusted,
+        info,
+    })
+}
+
+fn build_http(cfg: rustls::ClientConfig) -> Result<reqwest::blocking::Client> {
+    Ok(reqwest::blocking::Client::builder()
+        .tls_backend_preconfigured(cfg)
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(None)
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("FreeBV-client/", env!("CARGO_PKG_VERSION")))
+        .build()?)
+}
+
+fn parse<T: DeserializeOwned>(res: Response) -> Result<T> {
+    let res = check(res)?;
+    Ok(res.json()?)
+}
+
+fn check(res: Response) -> Result<Response> {
+    if res.status().is_success() {
+        return Ok(res);
+    }
+    let status = res.status();
+    let body = res.bytes().unwrap_or_default();
+    Err(match serde_json::from_slice::<ApiError>(&body) {
+        Ok(e) => ClientError::Api(e),
+        Err(_) => ClientError::Protocol(format!("HTTP {status}")),
+    })
+}
+
+/// Files smaller than this are sent as they are; compressing them gains
+/// nothing.
+const COMPRESS_FROM: u64 = 4096;
+
+/// A connection to one server.
+pub struct Client {
+    base: String,
+    http: reqwest::blocking::Client,
+    token: Option<String>,
+}
+
+impl Client {
+    pub fn new(addr: &str, trust: Trust) -> Result<Self> {
+        let base = normalise_address(addr)?;
+        let cfg = match trust {
+            Trust::System => tls::system_config()?,
+            Trust::Pinned(fp) => tls::pinned_config(&fp)?,
+        };
+        Ok(Self {
+            base,
+            http: build_http(cfg)?,
+            token: None,
+        })
+    }
+
+    pub fn address(&self) -> &str {
+        &self.base
+    }
+
+    /// Uses a saved session token.
+    pub fn with_token(mut self, token: impl Into<String>) -> Self {
+        self.token = Some(token.into());
+        self
+    }
+
+    pub fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
+    fn req(&self, m: Method, path: &str) -> RequestBuilder {
+        let mut r = self
+            .http
+            .request(m, format!("{}{}{path}", self.base, freebv_api::API_PREFIX));
+        if let Some(t) = &self.token {
+            r = r.bearer_auth(t);
+        }
+        r
+    }
+
+    fn send(&self, r: RequestBuilder) -> Result<Response> {
+        r.send().map_err(|e| {
+            if is_cert_error(&e) {
+                ClientError::CertificateChanged
+            } else {
+                ClientError::Http(e)
+            }
+        })
+    }
+
+    fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        parse(self.send(self.req(Method::GET, path))?)
+    }
+
+    fn call<B: Serialize, T: DeserializeOwned>(
+        &self,
+        m: Method,
+        path: &str,
+        body: &B,
+    ) -> Result<T> {
+        parse(self.send(self.req(m, path).json(body))?)
+    }
+
+    // ---- public and account ----
+
+    pub fn info(&self) -> Result<ServerInfo> {
+        self.get("/info")
+    }
+
+    /// Creates the first admin with the server's one-time setup token and
+    /// signs in as them.
+    pub fn setup(&mut self, setup_token: &str, username: &str, password: &str) -> Result<Me> {
+        let s: Session = self.call(
+            Method::POST,
+            "/setup",
+            &SetupRequest {
+                setup_token: setup_token.to_owned(),
+                username: username.to_owned(),
+                password: password.to_owned(),
+            },
+        )?;
+        self.token = Some(s.token);
+        Ok(s.user)
+    }
+
+    pub fn login(&mut self, username: &str, password: &str, device_name: &str) -> Result<Me> {
+        let s: Session = self.call(
+            Method::POST,
+            "/auth/login",
+            &LoginRequest {
+                username: username.to_owned(),
+                password: password.to_owned(),
+                device_name: device_name.to_owned(),
+            },
+        )?;
+        self.token = Some(s.token);
+        Ok(s.user)
+    }
+
+    pub fn logout(&mut self) -> Result<()> {
+        check(self.send(self.req(Method::POST, "/auth/logout"))?)?;
+        self.token = None;
+        Ok(())
+    }
+
+    pub fn me(&self) -> Result<Me> {
+        self.get("/me")
+    }
+
+    // ---- blobs ----
+
+    /// Which of these the server needs uploaded.
+    pub fn missing(&self, hashes: &[BlobHash]) -> Result<Vec<BlobHash>> {
+        let mut out = Vec::new();
+        for chunk in hashes.chunks(blob::MAX_MISSING_BATCH) {
+            let r: MissingResponse = self.call(
+                Method::POST,
+                "/blobs/missing",
+                &MissingRequest {
+                    hashes: chunk.to_vec(),
+                },
+            )?;
+            out.extend(r.missing);
+        }
+        Ok(out)
+    }
+
+    /// Uploads a file, compressed with zstd on the way when it is large
+    /// enough. Skips the transfer if the server says it doesn't need it.
+    pub fn upload_file(&self, path: &Path, private: bool) -> Result<BlobStored> {
+        let (hash, size) = hash_file(path)?;
+        if self.missing(&[hash])?.is_empty() {
+            return Ok(BlobStored { hash, size });
+        }
+        let mut req = self
+            .req(Method::PUT, &format!("/blobs/{hash}?private={private}"))
+            .header(blob::SIZE_HEADER, size.to_string());
+        // Kept alive until the request is sent.
+        let mut _packed = None;
+        if size >= COMPRESS_FROM {
+            let mut tmp = tempfile::tempfile()?;
+            {
+                let mut enc = zstd::Encoder::new(BufWriter::new(&mut tmp), 3)?;
+                enc.set_pledged_src_size(Some(size))?;
+                io::copy(&mut BufReader::new(File::open(path)?), &mut enc)?;
+                enc.finish()?.flush()?;
+            }
+            tmp.rewind()?;
+            let len = tmp.metadata()?.len();
+            req = req
+                .header(blob::ENCODING_HEADER, Encoding::Zstd.as_str())
+                .body(reqwest::blocking::Body::sized(tmp.try_clone()?, len));
+            _packed = Some(tmp);
+        } else {
+            req = req.body(std::fs::read(path)?);
+        }
+        parse(self.send(req)?)
+    }
+
+    /// Downloads a blob into `dest`: unpacks it with a limit of `max_size`
+    /// bytes, checks its hash, and only then moves it into place.
+    pub fn download(&self, hash: &BlobHash, dest: &Path, max_size: u64) -> Result<u64> {
+        let res = check(self.send(self.req(Method::GET, &format!("/blobs/{hash}")))?)?;
+        let header = |n: &str| {
+            res.headers()
+                .get(n)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        };
+        if header(blob::HASH_HEADER).as_deref() != Some(hash.to_hex().as_str()) {
+            return Err(ClientError::Protocol("wrong or missing hash header".into()));
+        }
+        let enc = header(blob::ENCODING_HEADER)
+            .as_deref()
+            .and_then(Encoding::parse)
+            .ok_or_else(|| ClientError::Protocol("unknown encoding".into()))?;
+        let dir = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        let mut w = Hashing {
+            h: blake3::Hasher::new(),
+            w: BufWriter::new(tmp.as_file_mut()),
+        };
+        let n = match enc {
+            Encoding::Identity => copy_limited(res, &mut w, max_size)?,
+            Encoding::Zstd => {
+                let mut d = zstd::Decoder::new(res)?;
+                d.window_log_max(27)?;
+                copy_limited(d, &mut w, max_size)?
+            }
+        };
+        w.w.flush()?;
+        let got = BlobHash::from_bytes(*w.h.finalize().as_bytes());
+        drop(w);
+        if got != *hash {
+            return Err(ClientError::HashMismatch);
+        }
+        tmp.persist(dest).map_err(|e| ClientError::Io(e.error))?;
+        Ok(n)
+    }
+
+    // ---- admin ----
+
+    pub fn settings(&self) -> Result<Settings> {
+        self.get("/admin/settings")
+    }
+    pub fn set_settings(&self, s: &Settings) -> Result<Settings> {
+        self.call(Method::PUT, "/admin/settings", s)
+    }
+    pub fn roles(&self) -> Result<Vec<Role>> {
+        self.get("/admin/roles")
+    }
+    pub fn set_role(&self, name: &str, permissions: Vec<String>) -> Result<Role> {
+        self.call(
+            Method::PUT,
+            &format!("/admin/roles/{name}"),
+            &RoleUpdate { permissions },
+        )
+    }
+    pub fn delete_role(&self, name: &str) -> Result<()> {
+        check(self.send(self.req(Method::DELETE, &format!("/admin/roles/{name}")))?).map(drop)
+    }
+    pub fn users(&self) -> Result<Vec<UserSummary>> {
+        self.get("/admin/users")
+    }
+    pub fn create_user(&self, u: &CreateUser) -> Result<UserSummary> {
+        self.call(Method::POST, "/admin/users", u)
+    }
+    pub fn update_user(&self, id: &str, u: &UpdateUser) -> Result<UserSummary> {
+        self.call(Method::PATCH, &format!("/admin/users/{id}"), u)
+    }
+    pub fn audit(&self, before: Option<i64>, limit: u32) -> Result<Vec<AuditEntry>> {
+        let mut q = format!("/admin/audit?limit={limit}");
+        if let Some(b) = before {
+            q.push_str(&format!("&before={b}"));
+        }
+        self.get(&q)
+    }
+}
+
+fn is_cert_error(e: &reqwest::Error) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(s) = cur {
+        if let Some(r) = s.downcast_ref::<rustls::Error>() {
+            return matches!(r, rustls::Error::InvalidCertificate(_));
+        }
+        // An io::Error wrapping another error hides it from `source()`.
+        cur = match s.downcast_ref::<io::Error>().and_then(|io| io.get_ref()) {
+            Some(inner) => Some(inner as &(dyn std::error::Error + 'static)),
+            None => s.source(),
+        };
+    }
+    false
+}
+
+/// BLAKE3 hash and size of a file, read in a stream.
+pub fn hash_file(path: &Path) -> Result<(BlobHash, u64)> {
+    let mut h = blake3::Hasher::new();
+    let n = io::copy(
+        &mut BufReader::with_capacity(256 << 10, File::open(path)?),
+        &mut h,
+    )?;
+    Ok((BlobHash::from_bytes(*h.finalize().as_bytes()), n))
+}
+
+fn copy_limited(mut r: impl Read, w: &mut impl Write, limit: u64) -> Result<u64> {
+    let mut buf = vec![0u8; 256 << 10];
+    let mut n = 0u64;
+    loop {
+        let k = match r.read(&mut buf) {
+            Ok(0) => return Ok(n),
+            Ok(k) => k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        n += k as u64;
+        if n > limit {
+            return Err(ClientError::TooLarge(limit));
+        }
+        w.write_all(&buf[..k])?;
+    }
+}
+
+struct Hashing<W> {
+    h: blake3::Hasher,
+    w: W,
+}
+
+impl<W: Write> Write for Hashing<W> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let k = self.w.write(b)?;
+        self.h.update(&b[..k]);
+        Ok(k)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.w.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses() {
+        assert_eq!(
+            normalise_address("shop.lan").unwrap(),
+            "https://shop.lan:8443"
+        );
+        assert_eq!(
+            normalise_address("192.168.1.20:9000").unwrap(),
+            "https://192.168.1.20:9000"
+        );
+        assert_eq!(
+            normalise_address("https://srv.example/").unwrap(),
+            "https://srv.example:8443"
+        );
+        assert_eq!(
+            normalise_address("[::1]:8443").unwrap(),
+            "https://[::1]:8443"
+        );
+        for bad in [
+            "http://x",
+            "ftp://x",
+            "",
+            "a b",
+            "x/y",
+            "user@host",
+            "https://",
+        ] {
+            assert!(normalise_address(bad).is_err(), "{bad}");
+        }
+    }
+}

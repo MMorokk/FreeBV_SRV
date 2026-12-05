@@ -1,0 +1,145 @@
+//! The client against a real server over TLS.
+
+#![allow(clippy::unwrap_used)]
+
+use std::sync::Arc;
+
+use freebv_api::admin::CreateUser;
+use freebv_client::{probe, Client, ClientError, Trust};
+use freebv_srv::app::{router, AppState};
+use freebv_srv::config::TlsConfig;
+use freebv_srv::db::Db;
+use freebv_srv::storage::Storage;
+
+struct Server {
+    addr: String,
+    fingerprint: String,
+    setup_token: String,
+    _dir: tempfile::TempDir,
+}
+
+fn start() -> Server {
+    let dir = tempfile::tempdir().unwrap();
+    let tls = freebv_srv::tls::load(&TlsConfig::default(), dir.path()).unwrap();
+    let db = Db::memory().unwrap();
+    let setup_token = freebv_srv::setup::ensure_token(&db.conn().unwrap())
+        .unwrap()
+        .unwrap();
+    let storage = Storage::with_store(
+        Arc::new(object_store::memory::InMemory::new()),
+        dir.path().join("tmp"),
+    )
+    .unwrap();
+    let state = AppState::new(db, storage);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cfg = tls.config.clone();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async move {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            tx.send(l.local_addr().unwrap()).unwrap();
+            freebv_srv::serve::serve(l, cfg, router(state), std::future::pending())
+                .await
+                .unwrap();
+        });
+    });
+    let addr = rx.recv().unwrap();
+    Server {
+        addr: addr.to_string(),
+        fingerprint: tls.fingerprint,
+        setup_token,
+        _dir: dir,
+    }
+}
+
+#[test]
+fn probe_pin_setup_upload_download() {
+    let s = start();
+    let p = probe(&s.addr).unwrap();
+    assert_eq!(p.fingerprint, s.fingerprint);
+    assert!(!p.publicly_trusted);
+    assert!(p.info.needs_setup);
+
+    // The system CAs don't know a self-signed server.
+    let sys = Client::new(&s.addr, Trust::System).unwrap();
+    assert!(sys.info().is_err());
+
+    let mut c = Client::new(&s.addr, Trust::Pinned(p.fingerprint.to_lowercase())).unwrap();
+    let me = c
+        .setup(&s.setup_token, "morok", "correct horse battery")
+        .unwrap();
+    assert_eq!(me.role, "admin");
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("board.brd");
+    let text: String = (0..50_000)
+        .map(|i| format!("PART U{i} NET PP3V3_S5\n"))
+        .collect();
+    std::fs::write(&src, &text).unwrap();
+    let stored = c.upload_file(&src, false).unwrap();
+    assert_eq!(stored.size, text.len() as u64);
+    // A second upload of the same file sends nothing.
+    assert_eq!(c.upload_file(&src, false).unwrap(), stored);
+    assert!(c.missing(&[stored.hash]).unwrap().is_empty());
+
+    let out = dir.path().join("copy.brd");
+    assert_eq!(
+        c.download(&stored.hash, &out, 10 << 20).unwrap(),
+        text.len() as u64
+    );
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), text);
+    let small = dir.path().join("small.brd");
+    assert!(matches!(
+        c.download(&stored.hash, &small, 1000),
+        Err(ClientError::TooLarge(1000))
+    ));
+    assert!(
+        !small.exists(),
+        "nothing is left behind when a download fails"
+    );
+
+    // Tiny files go up uncompressed.
+    let tiny = dir.path().join("tiny.txt");
+    std::fs::write(&tiny, "hi").unwrap();
+    c.upload_file(&tiny, true).unwrap();
+    assert_eq!(c.me().unwrap().private_files_used, 2);
+
+    // Admin calls.
+    let u = c
+        .create_user(&CreateUser {
+            username: "bench2".into(),
+            password: "another long password".into(),
+            role: None,
+        })
+        .unwrap();
+    assert_eq!(u.role, "reader");
+    let mut st = c.settings().unwrap();
+    st.name = "Shop".into();
+    c.set_settings(&st).unwrap();
+    assert_eq!(c.info().unwrap().name, "Shop");
+    assert!(c
+        .audit(None, 50)
+        .unwrap()
+        .iter()
+        .any(|e| e.action == "user.create"));
+
+    c.logout().unwrap();
+    assert!(c.me().is_err());
+}
+
+#[test]
+fn a_changed_certificate_is_refused() {
+    let s = start();
+    let wrong = "00:".repeat(31) + "00";
+    let c = Client::new(&s.addr, Trust::Pinned(wrong)).unwrap();
+    assert!(
+        matches!(c.info(), Err(ClientError::CertificateChanged)),
+        "{:?}",
+        c.info()
+    );
+}
+
+#[test]
+fn http_addresses_are_refused() {
+    assert!(Client::new("http://127.0.0.1:8443", Trust::System).is_err());
+}

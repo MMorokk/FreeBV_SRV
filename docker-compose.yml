@@ -1,0 +1,13 @@
+# Start with:   docker compose up -d
+# First start:  docker compose logs freebv   (shows the one-time setup token)
+services:
+  freebv:
+    image: ghcr.io/mmorokk/freebv-srv:latest
+    restart: unless-stopped
+    ports:
+      - "8443:8443"
+    volumes:
+      - freebv-data:/data
+
+volumes:
+  freebv-data:

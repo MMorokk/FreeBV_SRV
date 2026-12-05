@@ -1,54 +1,65 @@
 # FreeBV Server
 
-Your own library of boardviews, schematics and repair notes. Search it from
-inside [FreeBV](https://github.com/MMorokk/FreeBV), share it with your shop,
-or with everyone.
+**Your own library of boardviews, schematics and repair notes.** Keep every
+board you work on in one place, open it from inside
+[FreeBV](https://github.com/MMorokk/FreeBV) on any bench, and share it with
+your shop or with everyone.
 
-> **Status: early development.** The server is being built in the open. Nothing
-> here is ready to run yet; this page will get a one-command start as soon as
-> there is something to start.
+> **Status: early alpha.** The server runs and is tested, but the FreeBV app
+> panels that use it (Servers, Admin) are still being built. Watch this repo
+> or the FreeBV releases to know when you can connect.
 
-## What it will do
+## Run it in one minute
 
-- **Keep whole devices together.** A device holds one or more boardviews, any
-  number of PDFs (schematics, datasheets), notes and meter readings.
-- **Used only from inside FreeBV.** The server is an API with no web pages.
-  Logging in, searching, uploading and running the server (users, invites,
-  limits, storage, settings, audit log) all happen in native FreeBV panels.
-- **Small and fast.** One Rust binary with SQLite. Files are stored once by
-  their BLAKE3 hash and compressed with zstd when that saves space, then sent
-  to FreeBV exactly as stored.
-- **Your storage.** Local disk, or any S3-compatible bucket (Hetzner, Backblaze
-  B2, Cloudflare R2, MinIO, AWS and more).
-- **Private or public, your call.** Private, public by invite, public with
-  join requests, or open sign-up. Everything is an admin setting.
-- **Secure by default.** HTTPS only, Argon2id passwords, hashed session tokens,
-  strict size limits and a permission check on every request.
+```sh
+docker run -d --name freebv -p 8443:8443 -v freebv:/data ghcr.io/mmorokk/freebv-srv
+docker logs freebv
+```
 
-## Layout
+The log shows a **one-time setup token** and the server's **certificate
+fingerprint**. In FreeBV choose **Servers → Add**, enter
+`https://<this computer's address>:8443`, check the fingerprint matches, and
+paste the token to create your admin account. That's it.
+
+No Docker? Download the single program for Linux, Windows, macOS or a
+Raspberry Pi from [Releases](https://github.com/MMorokk/FreeBV_SRV/releases)
+and run `freebv-srv`. Step-by-step guides: [docs](docs/README.md).
+
+## What you get
+
+- **Whole devices in one place.** Boardviews, any number of PDFs, notes and
+  meter readings belong together.
+- **Everything happens in FreeBV.** No web pages, no browser. Searching,
+  uploading and running the server (users, invites, limits, storage,
+  settings, audit log) are native panels in the app.
+- **Small and fast.** One program with a built-in database; about 15 MB of
+  memory when idle. Files are stored once, compressed when that helps (text
+  boardviews shrink 4 to 17 times), and sent to FreeBV exactly as stored.
+- **Your storage.** Your own disk, or a cheap S3-compatible bucket: Hetzner,
+  Backblaze B2, Cloudflare R2, Wasabi, MinIO, Garage, AWS.
+- **Private or public, your call.** Admins decide who can join, who can
+  upload, how much private space each person gets, and much more.
+- **Secure by default.** HTTPS only, Argon2id passwords, hashed sessions,
+  strict size limits, a permission check on every request, and an audit log.
+
+## For developers
 
 | Crate | What it is |
 | --- | --- |
-| [`freebv-api`](crates/freebv-api) | The wire protocol: requests, replies, roles and limits shared by the app and the server. No I/O. |
-| [`freebv-client`](crates/freebv-client) | The client the FreeBV app uses: HTTPS with certificate pinning, hash-checked downloads. |
-| [`freebv-srv`](crates/freebv-srv) | The server itself, as a library plus the `freebv-srv` binary. |
-
-## Building
+| [`freebv-api`](crates/freebv-api) | The wire protocol shared by the app and the server. No I/O. |
+| [`freebv-client`](crates/freebv-client) | The client FreeBV uses: certificate pinning, hash-checked downloads. |
+| [`freebv-srv`](crates/freebv-srv) | The server, as a library plus the `freebv-srv` program. |
 
 ```sh
-cargo build --release
-cargo test --workspace
+cargo test --workspace          # all tests, including the permission matrix
+cargo run -p freebv-srv -- --data-dir ./data
 ```
 
-Needs a recent stable Rust (see `rust-version` in `Cargo.toml`).
-
-## Security
-
-Please report security problems privately, as described in
-[SECURITY.md](SECURITY.md).
+Design notes: [docs/design.md](docs/design.md). Security problems: please
+report them privately, see [SECURITY.md](SECURITY.md).
 
 ## Licence
 
 GPL-3.0-or-later, the same as FreeBV. See [LICENSE](LICENSE). The FreeBV
-project has no terms of service; each server's operator may publish their own
-rules.
+project has no terms of service; each server's operator may publish their
+own rules.

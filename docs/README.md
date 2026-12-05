@@ -1,10 +1,21 @@
-# FreeBV Server documentation
+# FreeBV Server guides
 
-These guides grow with the server. Each one is step by step with commands you
-can copy.
+Pick how you want to run it:
 
-- Setting up: Docker, plain binary on Linux, Windows, macOS, Raspberry Pi
-  *(coming with the first release)*
-- Running it: first admin, HTTPS, S3 storage, backups, upgrades *(coming)*
-- Running a public server *(coming)*
-- [Design notes](design.md): how the server stores files and checks access
+| Guide | For |
+| --- | --- |
+| [Docker](docker.md) | Any machine with Docker, the quickest start |
+| [Linux](linux.md) | A plain program with systemd; also Raspberry Pi |
+| [Windows](windows.md) | A shop PC running Windows |
+| [macOS](macos.md) | A Mac |
+
+Then:
+
+| Guide | About |
+| --- | --- |
+| [First start](first-start.md) | Setup token, fingerprint, first admin |
+| [HTTPS and certificates](https.md) | Self-signed, your own certificate, reverse proxies |
+| [Storage](storage.md) | Local disk or an S3-compatible bucket |
+| [Backups and upgrades](backups.md) | What to back up, how to upgrade |
+| [Configuration reference](configuration.md) | The config file and admin settings |
+| [Design notes](design.md) | How files are stored and access is checked |
