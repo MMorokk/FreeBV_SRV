@@ -62,7 +62,7 @@ impl FromStr for BlobHash {
             }
         }
         let mut out = [0u8; 32];
-        for (i, pair) in b.chunks_exact(2).enumerate() {
+        for (i, pair) in b.as_chunks::<2>().0.iter().enumerate() {
             out[i] = (nibble(pair[0])? << 4) | nibble(pair[1])?;
         }
         Ok(Self(out))

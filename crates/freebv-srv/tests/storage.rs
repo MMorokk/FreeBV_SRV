@@ -249,7 +249,7 @@ fn s3_config_never_prints_the_secret() {
 }
 
 /// Runs against a real S3-compatible server when `FREEBV_TEST_S3_ENDPOINT`
-/// is set (CI starts MinIO). With `FREEBV_REQUIRE_S3=1` a missing endpoint
+/// is set (CI starts an S3 emulator). With `FREEBV_REQUIRE_S3=1` a missing endpoint
 /// fails instead of skipping.
 #[tokio::test]
 async fn s3_round_trip_and_compression() {
