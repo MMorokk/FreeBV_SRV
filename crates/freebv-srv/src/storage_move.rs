@@ -84,8 +84,22 @@ pub fn target_config(t: &StorageTarget, data_dir: &Path) -> Result<StorageConfig
     })
 }
 
+/// How long a check may take. Well under the 30 s request limit: an
+/// unreachable host can otherwise keep the store's retries going.
+const CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// Writes, reads back and deletes a small file. The error is for the admin.
 pub async fn check_store(store: &dyn ObjectStore) -> Result<(), String> {
+    match tokio::time::timeout(CHECK_TIMEOUT, check_store_inner(store)).await {
+        Ok(r) => r,
+        Err(_) => Err(format!(
+            "can't reach it: no answer within {} seconds",
+            CHECK_TIMEOUT.as_secs()
+        )),
+    }
+}
+
+async fn check_store_inner(store: &dyn ObjectStore) -> Result<(), String> {
     let probe = format!("freebv-check/{}", hex::encode(crate::auth::random::<8>()));
     let at = ObjPath::from(probe);
     let body = b"FreeBV storage check".to_vec();
