@@ -1,0 +1,216 @@
+//! Shared state, request extractors and the router.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::num::NonZeroU32;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts};
+use axum::http::request::Parts;
+use axum::http::{header, StatusCode};
+use axum::routing::{get, patch, post, put};
+use axum::Router;
+use freebv_api::perm::Role;
+use freebv_api::ErrorCode;
+use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
+use tower_http::timeout::TimeoutLayer;
+
+use crate::auth::{token_hash, PasswordPool};
+use crate::db::{self, Db, UserRow};
+use crate::error::{AppError, AppResult};
+use crate::routes;
+use crate::storage::Storage;
+
+/// Largest JSON request body.
+pub const JSON_LIMIT: usize = 1 << 20;
+
+/// Everything a request handler can reach.
+#[derive(Clone)]
+pub struct AppState(pub Arc<Inner>);
+
+pub struct Inner {
+    pub db: Db,
+    pub storage: Storage,
+    pub passwords: PasswordPool,
+    /// Login and setup attempts per client address.
+    pub login_by_ip: DefaultKeyedRateLimiter<IpAddr>,
+    /// Login attempts per username, wherever they come from.
+    pub login_by_name: DefaultKeyedRateLimiter<String>,
+    /// Wakes the background compressor after an upload.
+    pub compress_wake: tokio::sync::Notify,
+}
+
+impl std::ops::Deref for AppState {
+    type Target = Inner;
+    fn deref(&self) -> &Inner {
+        &self.0
+    }
+}
+
+impl AppState {
+    pub fn new(db: Db, storage: Storage) -> Self {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get() / 2)
+            .unwrap_or(1);
+        let per_min = |n: u32| Quota::per_minute(NonZeroU32::new(n).unwrap_or(NonZeroU32::MIN));
+        Self(Arc::new(Inner {
+            db,
+            storage,
+            passwords: PasswordPool::new(threads.clamp(1, 4)),
+            login_by_ip: RateLimiter::keyed(per_min(20)),
+            login_by_name: RateLimiter::keyed(per_min(6)),
+            compress_wake: tokio::sync::Notify::new(),
+        }))
+    }
+}
+
+/// The client's address, or 0.0.0.0 when there is no socket (tests).
+#[derive(Debug, Clone, Copy)]
+pub struct ClientIp(pub IpAddr);
+
+impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
+    type Rejection = std::convert::Infallible;
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        let ip = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| c.0.ip())
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        Ok(Self(ip))
+    }
+}
+
+/// A signed-in, not suspended user and their role.
+#[derive(Debug, Clone)]
+pub struct User {
+    pub row: UserRow,
+    pub role: Role,
+    pub token_hash: [u8; 32],
+}
+
+impl User {
+    pub fn id(&self) -> &str {
+        &self.row.id
+    }
+
+    pub fn can(&self, perm: &str) -> bool {
+        self.role.allows(perm)
+    }
+
+    pub fn require(&self, perm: &str) -> AppResult<()> {
+        if self.can(perm) {
+            Ok(())
+        } else {
+            Err(AppError::forbidden())
+        }
+    }
+}
+
+/// Only refresh `last_used` this often, to keep reads cheap.
+const TOUCH_EVERY: i64 = 60;
+
+impl FromRequestParts<AppState> for User {
+    type Rejection = AppError;
+    async fn from_request_parts(parts: &mut Parts, st: &AppState) -> AppResult<Self> {
+        let token = parts
+            .headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .filter(|t| !t.is_empty() && t.len() <= 128)
+            .ok_or_else(AppError::unauthenticated)?;
+        let th = token_hash(token);
+        let found = st
+            .db
+            .run(move |c| {
+                let Some((user, last_used)) = db::session(c, &th)? else {
+                    return Ok(None);
+                };
+                let idle = db::settings(c)?.session_idle_secs as i64;
+                let now = db::now();
+                if now - last_used > idle {
+                    db::delete_session(c, &th)?;
+                    return Ok(None);
+                }
+                if user.suspended {
+                    return Ok(None);
+                }
+                if now - last_used > TOUCH_EVERY {
+                    db::touch_session(c, &th)?;
+                }
+                let role = db::role(c, &user.role)?;
+                Ok(role.map(|role| User {
+                    row: user,
+                    role,
+                    token_hash: th,
+                }))
+            })
+            .await?;
+        found.ok_or_else(AppError::unauthenticated)
+    }
+}
+
+/// A user if the request carries a valid session, otherwise nobody.
+#[derive(Debug, Clone)]
+pub struct MaybeUser(pub Option<User>);
+
+impl FromRequestParts<AppState> for MaybeUser {
+    type Rejection = AppError;
+    async fn from_request_parts(parts: &mut Parts, st: &AppState) -> AppResult<Self> {
+        if !parts.headers.contains_key(header::AUTHORIZATION) {
+            return Ok(Self(None));
+        }
+        User::from_request_parts(parts, st)
+            .await
+            .map(|u| Self(Some(u)))
+    }
+}
+
+/// Refuses the request if `key` has used up its attempts.
+pub fn check_rate<K: std::hash::Hash + Eq + Clone>(
+    lim: &DefaultKeyedRateLimiter<K>,
+    key: &K,
+) -> AppResult<()> {
+    lim.check_key(key)
+        .map_err(|_| AppError::new(ErrorCode::RateLimited, "too many attempts; wait a minute"))
+}
+
+/// Builds the API router.
+pub fn router(state: AppState) -> Router {
+    let api = Router::new()
+        .route("/info", get(routes::info))
+        .route("/setup", post(routes::setup))
+        .route("/auth/login", post(routes::login))
+        .route("/auth/logout", post(routes::logout))
+        .route("/me", get(routes::me))
+        .route("/blobs/missing", post(routes::blobs_missing))
+        .route(
+            "/admin/settings",
+            get(routes::get_settings).put(routes::put_settings),
+        )
+        .route("/admin/roles", get(routes::get_roles))
+        .route(
+            "/admin/roles/{name}",
+            put(routes::put_role).delete(routes::delete_role),
+        )
+        .route(
+            "/admin/users",
+            get(routes::get_users).post(routes::create_user),
+        )
+        .route("/admin/users/{id}", patch(routes::update_user))
+        .route("/admin/audit", get(routes::get_audit))
+        .layer(DefaultBodyLimit::max(JSON_LIMIT))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(30),
+        ));
+    // Blob transfers stream for as long as they need and enforce their own
+    // size limit from the server settings.
+    let blobs = Router::new()
+        .route("/blobs/{hash}", put(routes::put_blob).get(routes::get_blob))
+        .layer(DefaultBodyLimit::disable());
+    Router::new()
+        .nest(freebv_api::API_PREFIX, api.merge(blobs))
+        .fallback(|| async { AppError::not_found() })
+        .with_state(state)
+}

@@ -412,3 +412,208 @@ pub fn audit(
     )?;
     Ok(())
 }
+
+// ---- users and sessions -------------------------------------------------
+
+/// A user row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserRow {
+    pub id: String,
+    pub username: String,
+    pub password_hash: String,
+    pub role: String,
+    pub private_files_quota: Option<u64>,
+    pub private_notes_quota: Option<u64>,
+    pub bonus_bytes: u64,
+    pub suspended: bool,
+    pub trusted: bool,
+    pub created: i64,
+}
+
+const USER_COLS: &str = "id, username, password_hash, role, private_files_quota, \
+    private_notes_quota, bonus_bytes, suspended, trusted, created";
+
+fn user_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<UserRow> {
+    Ok(UserRow {
+        id: r.get(0)?,
+        username: r.get(1)?,
+        password_hash: r.get(2)?,
+        role: r.get(3)?,
+        private_files_quota: r.get::<_, Option<i64>>(4)?.map(|v| v as u64),
+        private_notes_quota: r.get::<_, Option<i64>>(5)?.map(|v| v as u64),
+        bonus_bytes: r.get::<_, i64>(6)? as u64,
+        suspended: r.get::<_, i64>(7)? != 0,
+        trusted: r.get::<_, i64>(8)? != 0,
+        created: r.get(9)?,
+    })
+}
+
+pub fn user_count(c: &Connection) -> Result<u64, DbError> {
+    Ok(c.query_row("SELECT COUNT(*) FROM users", [], |r| r.get::<_, i64>(0))? as u64)
+}
+
+pub fn user_by_name(c: &Connection, name: &str) -> Result<Option<UserRow>, DbError> {
+    Ok(c.query_row(
+        &format!("SELECT {USER_COLS} FROM users WHERE username = ?1"),
+        [name],
+        user_from_row,
+    )
+    .optional()?)
+}
+
+pub fn user_by_id(c: &Connection, id: &str) -> Result<Option<UserRow>, DbError> {
+    Ok(c.query_row(
+        &format!("SELECT {USER_COLS} FROM users WHERE id = ?1"),
+        [id],
+        user_from_row,
+    )
+    .optional()?)
+}
+
+pub fn users(c: &Connection) -> Result<Vec<UserRow>, DbError> {
+    let mut st = c.prepare(&format!("SELECT {USER_COLS} FROM users ORDER BY username"))?;
+    let v = st.query_map([], user_from_row)?.collect::<Result<_, _>>()?;
+    Ok(v)
+}
+
+/// Inserts a user. Returns false if the username is taken.
+pub fn insert_user(c: &Connection, u: &UserRow) -> Result<bool, DbError> {
+    let n = c.execute(
+        "INSERT OR IGNORE INTO users (id, username, password_hash, role, created)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![u.id, u.username, u.password_hash, u.role, u.created],
+    )?;
+    Ok(n == 1)
+}
+
+pub fn update_user(c: &Connection, u: &UserRow) -> Result<(), DbError> {
+    c.execute(
+        "UPDATE users SET password_hash = ?2, role = ?3, private_files_quota = ?4,
+            private_notes_quota = ?5, bonus_bytes = ?6, suspended = ?7, trusted = ?8
+         WHERE id = ?1",
+        params![
+            u.id,
+            u.password_hash,
+            u.role,
+            u.private_files_quota.map(|v| v as i64),
+            u.private_notes_quota.map(|v| v as i64),
+            u.bonus_bytes as i64,
+            u.suspended as i64,
+            u.trusted as i64
+        ],
+    )?;
+    Ok(())
+}
+
+/// Users whose role holds `perm` and who are not suspended.
+pub fn active_users_with(c: &Connection, perm: &str) -> Result<u64, DbError> {
+    let mut n = 0;
+    for r in roles(c)? {
+        if r.allows(perm) {
+            n += c.query_row(
+                "SELECT COUNT(*) FROM users WHERE role = ?1 AND suspended = 0",
+                [&r.name],
+                |row| row.get::<_, i64>(0),
+            )? as u64;
+        }
+    }
+    Ok(n)
+}
+
+pub fn users_in_role(c: &Connection, role: &str) -> Result<u64, DbError> {
+    Ok(
+        c.query_row("SELECT COUNT(*) FROM users WHERE role = ?1", [role], |r| {
+            r.get::<_, i64>(0)
+        })? as u64,
+    )
+}
+
+pub fn delete_role(c: &Connection, name: &str) -> Result<bool, DbError> {
+    Ok(c.execute("DELETE FROM roles WHERE name = ?1 AND builtin = 0", [name])? == 1)
+}
+
+pub fn insert_session(
+    c: &Connection,
+    token_hash: &[u8; 32],
+    user: &str,
+    device: &str,
+) -> Result<(), DbError> {
+    let t = now();
+    c.execute(
+        "INSERT INTO sessions (token_hash, user_id, device_name, created, last_used)
+         VALUES (?1, ?2, ?3, ?4, ?4)",
+        params![token_hash.as_slice(), user, device, t],
+    )?;
+    Ok(())
+}
+
+/// The session's user and when it was last used.
+pub fn session(c: &Connection, token_hash: &[u8; 32]) -> Result<Option<(UserRow, i64)>, DbError> {
+    let cols = USER_COLS
+        .split(", ")
+        .map(|col| format!("u.{}", col.trim()))
+        .collect::<Vec<_>>();
+    Ok(c.query_row(
+        &format!(
+            "SELECT {}, s.last_used FROM sessions s JOIN users u ON u.id = s.user_id
+                 WHERE s.token_hash = ?1",
+            cols.join(", ")
+        ),
+        [token_hash.as_slice()],
+        |r| Ok((user_from_row(r)?, r.get::<_, i64>(10)?)),
+    )
+    .optional()?)
+}
+
+pub fn touch_session(c: &Connection, token_hash: &[u8; 32]) -> Result<(), DbError> {
+    c.execute(
+        "UPDATE sessions SET last_used = ?2 WHERE token_hash = ?1",
+        params![token_hash.as_slice(), now()],
+    )?;
+    Ok(())
+}
+
+pub fn delete_session(c: &Connection, token_hash: &[u8; 32]) -> Result<(), DbError> {
+    c.execute(
+        "DELETE FROM sessions WHERE token_hash = ?1",
+        [token_hash.as_slice()],
+    )?;
+    Ok(())
+}
+
+pub fn delete_user_sessions(c: &Connection, user: &str) -> Result<(), DbError> {
+    c.execute("DELETE FROM sessions WHERE user_id = ?1", [user])?;
+    Ok(())
+}
+
+pub fn last_seen(c: &Connection, user: &str) -> Result<Option<i64>, DbError> {
+    Ok(c.query_row(
+        "SELECT MAX(last_used) FROM sessions WHERE user_id = ?1",
+        [user],
+        |r| r.get(0),
+    )?)
+}
+
+pub fn audit_entries(
+    c: &Connection,
+    before: Option<i64>,
+    limit: u32,
+) -> Result<Vec<freebv_api::admin::AuditEntry>, DbError> {
+    let mut st = c.prepare(
+        "SELECT id, at, actor, action, target, detail FROM audit
+         WHERE id < ?1 ORDER BY id DESC LIMIT ?2",
+    )?;
+    let v = st
+        .query_map(params![before.unwrap_or(i64::MAX), limit], |r| {
+            Ok(freebv_api::admin::AuditEntry {
+                id: r.get(0)?,
+                at: r.get(1)?,
+                actor: r.get(2)?,
+                action: r.get(3)?,
+                target: r.get(4)?,
+                detail: r.get(5)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(v)
+}

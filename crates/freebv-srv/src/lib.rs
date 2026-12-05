@@ -3,8 +3,16 @@
 
 #![forbid(unsafe_code)]
 
+pub mod app;
+pub mod auth;
+pub mod config;
 pub mod db;
+pub mod error;
 pub mod jobs;
+pub mod routes;
+pub mod serve;
+pub mod setup;
 pub mod storage;
+pub mod tls;
 
 pub use freebv_api as api;

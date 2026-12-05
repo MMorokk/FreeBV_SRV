@@ -24,4 +24,21 @@ pub struct ServerInfo {
     /// apps and future plugins detect what they can use.
     #[serde(default)]
     pub features: Vec<String>,
+    /// Plugins this server offers or requires. Always empty until the plugin
+    /// system lands; present now so older apps already accept the field.
+    #[serde(default)]
+    pub plugins: Vec<PluginRef>,
+}
+
+/// A plugin a server names in its info. Installing one always goes through
+/// FreeBV's normal consent screen; a server can never install or grant
+/// permissions by itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginRef {
+    pub id: String,
+    pub version: String,
+    /// BLAKE3 of the plugin package.
+    pub hash: String,
+    #[serde(default)]
+    pub required: bool,
 }
