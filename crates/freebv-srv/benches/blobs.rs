@@ -33,11 +33,7 @@ fn chunks(data: &[u8]) -> impl futures::Stream<Item = Result<Bytes, String>> + U
 
 fn benches(c: &mut Criterion) {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    // Spool files go to RAM where possible, so the numbers measure this
-    // code rather than the CI machine's shared disk, which varied by more
-    // than 10% between back-to-back runs.
-    let shm = std::path::Path::new("/dev/shm");
-    let dir = if shm.is_dir() { tempfile::tempdir_in(shm) } else { tempfile::tempdir() }.unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let cfg = StorageConfig::Local {
         path: dir.path().join("blobs"),
     };

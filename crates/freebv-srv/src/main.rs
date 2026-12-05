@@ -90,7 +90,9 @@ fn run() -> Res {
             db::set_totp(&c, &u.id, None, false)?;
             db::delete_user_sessions(&c, &u.id)?;
             db::audit(&c, None, "cli.reset_two_factor", &u.id, &username)?;
-            println!("two-factor sign-in is off for {username}; they can sign in with their password");
+            println!(
+                "two-factor sign-in is off for {username}; they can sign in with their password"
+            );
             Ok(())
         }
         Cmd::Fingerprint => {
