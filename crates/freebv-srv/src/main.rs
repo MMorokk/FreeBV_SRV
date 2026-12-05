@@ -1,5 +1,142 @@
 #![forbid(unsafe_code)]
 
-fn main() {
-    println!("freebv-srv {}", env!("CARGO_PKG_VERSION"));
+use std::path::PathBuf;
+use std::time::Duration;
+
+use clap::{Parser, Subcommand};
+use freebv_srv::app::{router, AppState};
+use freebv_srv::config::Config;
+use freebv_srv::db::{self, Db};
+use freebv_srv::storage::Storage;
+use freebv_srv::{jobs, setup, tls};
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "FreeBV server: your own library of boardviews, schematics and repair notes"
+)]
+struct Cli {
+    /// Configuration file. Missing means defaults.
+    #[arg(short, long, env = "FREEBV_CONFIG", default_value = "freebv-srv.toml")]
+    config: PathBuf,
+    /// Overrides `data_dir` from the config file.
+    #[arg(long, env = "FREEBV_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+    /// Overrides `listen` from the config file, such as 0.0.0.0:8443.
+    #[arg(long, env = "FREEBV_LISTEN")]
+    listen: Option<std::net::SocketAddr>,
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the server (the default).
+    Serve,
+    /// Print a new one-time setup token, if the server has no users yet.
+    SetupToken,
+    /// Show the TLS certificate fingerprint FreeBV will ask you to confirm.
+    Fingerprint,
+}
+
+fn main() -> std::process::ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,hyper=warn,rustls=warn".into()),
+        )
+        .init();
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+type Res = Result<(), Box<dyn std::error::Error>>;
+
+fn run() -> Res {
+    let cli = Cli::parse();
+    let mut cfg = Config::load(&cli.config)?;
+    if let Some(d) = cli.data_dir {
+        cfg.data_dir = d;
+    }
+    if let Some(l) = cli.listen {
+        cfg.listen = l;
+    }
+    std::fs::create_dir_all(&cfg.data_dir)?;
+    match cli.cmd.unwrap_or(Cmd::Serve) {
+        Cmd::Serve => tokio::runtime::Runtime::new()?.block_on(serve(cfg)),
+        Cmd::SetupToken => {
+            let db = Db::open(&cfg.db_path())?;
+            let c = db.conn()?;
+            match setup::ensure_token(&c)? {
+                Some(t) => println!("{t}"),
+                None => println!("setup is done: this server already has users"),
+            }
+            Ok(())
+        }
+        Cmd::Fingerprint => {
+            let t = tls::load(&cfg.tls, &cfg.data_dir)?;
+            println!("{}", t.fingerprint);
+            Ok(())
+        }
+    }
+}
+
+async fn serve(cfg: Config) -> Res {
+    let db = Db::open(&cfg.db_path())?;
+    let storage = Storage::open(&cfg.storage(), cfg.tmp_dir())?;
+    let tls = tls::load(&cfg.tls, &cfg.data_dir)?;
+    {
+        let c = db.conn()?;
+        db::audit(&c, None, "server.start", env!("CARGO_PKG_VERSION"), "")?;
+        if let Some(token) = setup::ensure_token(&c)? {
+            println!();
+            println!("  This server has no admin yet. In FreeBV choose Servers > Add,");
+            println!("  enter this server's address and this one-time setup token:");
+            println!();
+            println!("      {token}");
+            println!();
+        }
+    }
+    let state = AppState::new(db.clone(), storage.clone());
+    tokio::spawn(compressor(state.clone()));
+    let listener = tokio::net::TcpListener::bind(cfg.listen).await?;
+    tracing::info!("listening on https://{}", cfg.listen);
+    tracing::info!(
+        "certificate SHA-256 {}{}",
+        tls.fingerprint,
+        if tls.self_signed {
+            " (self-signed)"
+        } else {
+            ""
+        }
+    );
+    let shutdown = async {
+        let _ = tokio::signal::ctrl_c().await;
+        tracing::info!("shutting down");
+    };
+    freebv_srv::serve::serve(listener, tls.config, router(state), shutdown).await?;
+    Ok(())
+}
+
+/// Compresses new blobs in the background, one batch at a time.
+async fn compressor(state: AppState) {
+    loop {
+        match jobs::compress_pending(&state.db, &state.storage, 16).await {
+            Ok(0) => {
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(300), state.compress_wake.notified())
+                        .await;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::error!("compressor: {e}");
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        }
+    }
 }

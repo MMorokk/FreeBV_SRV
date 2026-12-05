@@ -1,0 +1,717 @@
+//! Request handlers.
+
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use freebv_api::admin::{AuditEntry, CreateUser, RoleUpdate, UpdateUser, UserSummary};
+use freebv_api::auth::{valid_password, valid_username, LoginRequest, Me, Session, SetupRequest};
+use freebv_api::blob::{self, BlobStored, Encoding, MissingRequest, MissingResponse};
+use freebv_api::info::ServerInfo;
+use freebv_api::perm::{builtin, roles, Permission, Role};
+use freebv_api::settings::Settings;
+use freebv_api::{BlobHash, ErrorCode};
+use futures::TryStreamExt;
+use serde::Deserialize;
+
+use crate::app::{check_rate, AppState, ClientIp, MaybeUser, User};
+use crate::auth::{new_id, new_token, token_hash};
+use crate::db::{self, UserRow};
+use crate::error::{AppError, AppResult};
+use crate::setup;
+
+// ---- public -------------------------------------------------------------
+
+pub async fn info(State(st): State<AppState>) -> AppResult<Json<ServerInfo>> {
+    let (s, needs_setup) = st
+        .db
+        .run(|c| Ok((db::settings(c)?, db::user_count(c)? == 0)))
+        .await?;
+    Ok(Json(ServerInfo {
+        name: s.name,
+        description: s.description,
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        api_version: freebv_api::API_VERSION,
+        join_mode: s.join_mode,
+        anonymous_read: s.anonymous_read,
+        allowed_content: s.allowed_content,
+        rules: s.rules,
+        community_links: s.community_links,
+        needs_setup,
+        features: vec!["s3".to_owned(), "zstd".to_owned()],
+        plugins: Vec::new(),
+    }))
+}
+
+// ---- accounts -----------------------------------------------------------
+
+async fn me_for(st: &AppState, u: &User) -> AppResult<Me> {
+    let id = u.row.id.clone();
+    let quota_override = u.row.private_files_quota;
+    let bonus = u.row.bonus_bytes;
+    let (used, default_quota) = st
+        .db
+        .run(move |c| {
+            Ok((
+                db::private_files_used(c, &id)?,
+                db::settings(c)?.private_files_quota,
+            ))
+        })
+        .await?;
+    Ok(Me {
+        id: u.row.id.clone(),
+        username: u.row.username.clone(),
+        role: u.role.name.clone(),
+        permissions: u.role.permissions.iter().map(|p| p.to_string()).collect(),
+        private_files_used: used,
+        private_files_quota: quota_override
+            .unwrap_or(default_quota)
+            .saturating_add(bonus),
+    })
+}
+
+async fn start_session(st: &AppState, user: UserRow, device: String) -> AppResult<Session> {
+    let token = new_token();
+    let th = token_hash(&token);
+    let uid = user.id.clone();
+    let device: String = device
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    let role = st
+        .db
+        .run(move |c| {
+            db::insert_session(c, &th, &uid, &device)?;
+            db::role(c, &user.role).map(|r| (r, user))
+        })
+        .await?;
+    let (Some(role), row) = role else {
+        return Err(AppError::internal());
+    };
+    let u = User {
+        row,
+        role,
+        token_hash: th,
+    };
+    Ok(Session {
+        token,
+        user: me_for(st, &u).await?,
+    })
+}
+
+pub async fn setup(
+    State(st): State<AppState>,
+    ClientIp(ip): ClientIp,
+    Json(req): Json<SetupRequest>,
+) -> AppResult<Json<Session>> {
+    check_rate(&st.login_by_ip, &ip)?;
+    if !valid_username(&req.username) {
+        return Err(AppError::bad("usernames are 3 to 32 of a-z, 0-9, _ - ."));
+    }
+    if !valid_password(&req.password) {
+        return Err(AppError::bad("passwords are 10 to 256 characters"));
+    }
+    let hash = st
+        .passwords
+        .hash(req.password)
+        .await
+        .ok_or_else(AppError::internal)?;
+    let user = UserRow {
+        id: new_id(),
+        username: req.username,
+        password_hash: hash,
+        role: roles::ADMIN.to_owned(),
+        private_files_quota: None,
+        private_notes_quota: None,
+        bonus_bytes: 0,
+        suspended: false,
+        trusted: true,
+        created: db::now(),
+    };
+    let token = req.setup_token;
+    let u = user.clone();
+    let ok = st
+        .db
+        .run(move |c| {
+            let tx = c.transaction()?;
+            if db::user_count(&tx)? != 0 || !setup::check_and_clear(&tx, &token)? {
+                return Ok(false);
+            }
+            db::insert_user(&tx, &u)?;
+            db::audit(&tx, Some(&u.id), "setup.first_admin", &u.username, "")?;
+            tx.commit()?;
+            Ok(true)
+        })
+        .await?;
+    if !ok {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "setup is done or the token is wrong",
+        ));
+    }
+    Ok(Json(start_session(&st, user, "setup".to_owned()).await?))
+}
+
+pub async fn login(
+    State(st): State<AppState>,
+    ClientIp(ip): ClientIp,
+    Json(req): Json<LoginRequest>,
+) -> AppResult<Json<Session>> {
+    check_rate(&st.login_by_ip, &ip)?;
+    if req.username.len() > 64 || req.password.len() > 1024 {
+        return Err(AppError::bad("username or password too long"));
+    }
+    check_rate(&st.login_by_name, &req.username)?;
+    let name = req.username.clone();
+    let user = st.db.run(move |c| db::user_by_name(c, &name)).await?;
+    let phc = user.as_ref().map(|u| u.password_hash.clone());
+    let ok = st.passwords.verify(req.password, phc).await;
+    let Some(user) = user.filter(|u| ok && !u.suspended) else {
+        return Err(AppError::new(
+            ErrorCode::Unauthenticated,
+            "wrong username or password",
+        ));
+    };
+    let uid = user.id.clone();
+    st.db
+        .run(move |c| db::audit(c, Some(&uid), "auth.login", "", &ip.to_string()))
+        .await?;
+    Ok(Json(start_session(&st, user, req.device_name).await?))
+}
+
+pub async fn logout(State(st): State<AppState>, u: User) -> AppResult<StatusCode> {
+    let th = u.token_hash;
+    st.db.run(move |c| db::delete_session(c, &th)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn me(State(st): State<AppState>, u: User) -> AppResult<Json<Me>> {
+    Ok(Json(me_for(&st, &u).await?))
+}
+
+// ---- blobs --------------------------------------------------------------
+
+fn can_send_files(u: &User) -> bool {
+    u.can(builtin::UPLOAD) || u.can(builtin::PRIVATE_FILES)
+}
+
+pub async fn blobs_missing(
+    State(st): State<AppState>,
+    u: User,
+    Json(req): Json<MissingRequest>,
+) -> AppResult<Json<MissingResponse>> {
+    if !can_send_files(&u) {
+        return Err(AppError::forbidden());
+    }
+    if req.hashes.len() > blob::MAX_MISSING_BATCH {
+        return Err(AppError::bad("too many hashes in one request"));
+    }
+    let uid = u.row.id.clone();
+    let missing = st
+        .db
+        .run(move |c| {
+            let mut out = Vec::new();
+            for h in req.hashes {
+                if !db::can_read_blob(c, &h, &uid)? {
+                    out.push(h);
+                }
+            }
+            Ok(out)
+        })
+        .await?;
+    Ok(Json(MissingResponse { missing }))
+}
+
+#[derive(Deserialize)]
+pub struct PutBlobQuery {
+    #[serde(default)]
+    private: bool,
+}
+
+fn parse_hash(s: &str) -> AppResult<BlobHash> {
+    s.parse().map_err(|_| AppError::bad("not a blob hash"))
+}
+
+fn header_u64(h: &HeaderMap, name: &str) -> AppResult<Option<u64>> {
+    h.get(name)
+        .map(|v| {
+            v.to_str()
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| AppError::bad(format!("bad {name} header")))
+        })
+        .transpose()
+}
+
+pub async fn put_blob(
+    State(st): State<AppState>,
+    u: User,
+    Path(hash): Path<String>,
+    Query(q): Query<PutBlobQuery>,
+    headers: HeaderMap,
+    body: Body,
+) -> AppResult<(StatusCode, Json<BlobStored>)> {
+    let hash = parse_hash(&hash)?;
+    if q.private {
+        u.require(builtin::PRIVATE_FILES)?;
+    } else {
+        u.require(builtin::UPLOAD)?;
+    }
+    let enc = match headers.get(blob::ENCODING_HEADER) {
+        None => Encoding::Identity,
+        Some(v) => v
+            .to_str()
+            .ok()
+            .and_then(Encoding::parse)
+            .ok_or_else(|| AppError::bad("unknown encoding"))?,
+    };
+    let declared = header_u64(&headers, blob::SIZE_HEADER)?;
+    let uid = u.row.id.clone();
+    let (settings, used, known) = st
+        .db
+        .run(move |c| {
+            Ok((
+                db::settings(c)?,
+                db::private_files_used(c, &uid)?,
+                db::blob(c, &hash)?,
+            ))
+        })
+        .await?;
+    let quota = u
+        .row
+        .private_files_quota
+        .unwrap_or(settings.private_files_quota)
+        .saturating_add(u.row.bonus_bytes);
+    if q.private && !settings.private_files_enabled {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "this server does not keep private files",
+        ));
+    }
+    let max = settings.max_file_size;
+    let size_hint = declared.or(known.as_ref().map(|b| b.size));
+    if let Some(n) = size_hint {
+        if n > max {
+            return Err(AppError::new(
+                ErrorCode::PayloadTooLarge,
+                format!("the limit is {max} bytes"),
+            ));
+        }
+        if q.private && used.saturating_add(n) > quota {
+            return Err(AppError::new(
+                ErrorCode::QuotaExceeded,
+                "not enough private space left",
+            ));
+        }
+    }
+
+    // The bytes are always received and checked, even for a blob the server
+    // already has: holding the file is what grants access to it.
+    let stream = body.into_data_stream().map_err(|e| e.to_string());
+    let verified = st.storage.receive(hash, enc, stream, max).await?;
+    let size = verified.size;
+    if q.private && used.saturating_add(size) > quota {
+        return Err(AppError::new(
+            ErrorCode::QuotaExceeded,
+            "not enough private space left",
+        ));
+    }
+    let stored_already = known.is_some();
+    if !stored_already {
+        st.storage.put(verified).await?;
+    }
+    let uid = u.row.id.clone();
+    let private = q.private;
+    let created = st
+        .db
+        .run(move |c| {
+            let tx = c.transaction()?;
+            let created = db::insert_blob(&tx, &hash, size)?;
+            db::add_blob_ref(&tx, &hash, &uid, private)?;
+            tx.commit()?;
+            Ok(created)
+        })
+        .await?;
+    if created {
+        st.compress_wake.notify_one();
+    }
+    let code = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((code, Json(BlobStored { hash, size })))
+}
+
+pub async fn get_blob(
+    State(st): State<AppState>,
+    MaybeUser(u): MaybeUser,
+    Path(hash): Path<String>,
+) -> AppResult<Response> {
+    let hash = parse_hash(&hash)?;
+    // Same answer for "missing" and "not yours", so ids can't be probed.
+    let Some(u) = u.filter(|u| u.can(builtin::READ)) else {
+        return Err(AppError::not_found());
+    };
+    let uid = u.row.id.clone();
+    let row = st
+        .db
+        .run(move |c| {
+            if db::can_read_blob(c, &hash, &uid)? {
+                db::blob(c, &hash)
+            } else {
+                Ok(None)
+            }
+        })
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    let stream = st.storage.get(&hash, row.encoding).await?;
+    let mut res = Body::from_stream(stream).into_response();
+    let h = res.headers_mut();
+    let val = |s: String| HeaderValue::from_str(&s).map_err(|_| AppError::internal());
+    h.insert(
+        blob::ENCODING_HEADER,
+        HeaderValue::from_static(row.encoding.as_str()),
+    );
+    h.insert(blob::SIZE_HEADER, val(row.size.to_string())?);
+    h.insert(blob::HASH_HEADER, val(hash.to_hex())?);
+    h.insert(
+        axum::http::header::CONTENT_LENGTH,
+        val(row.stored_size.to_string())?,
+    );
+    h.insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    // Blobs never change, so a cache may keep them, but only for this user.
+    h.insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=31536000, immutable"),
+    );
+    Ok(res)
+}
+
+// ---- admin --------------------------------------------------------------
+
+pub async fn get_settings(State(st): State<AppState>, u: User) -> AppResult<Json<Settings>> {
+    u.require(builtin::MANAGE_SETTINGS)?;
+    Ok(Json(st.db.run(|c| db::settings(c)).await?))
+}
+
+pub async fn put_settings(
+    State(st): State<AppState>,
+    u: User,
+    Json(s): Json<Settings>,
+) -> AppResult<Json<Settings>> {
+    u.require(builtin::MANAGE_SETTINGS)?;
+    s.validate().map_err(|e| AppError::bad(e.to_string()))?;
+    let uid = u.row.id.clone();
+    let saved = s.clone();
+    st.db
+        .run(move |c| {
+            if db::role(c, &s.default_role)?.is_none() {
+                return Ok(false);
+            }
+            let tx = c.transaction()?;
+            db::set_settings(&tx, &s)?;
+            db::audit(&tx, Some(&uid), "settings.update", "", "")?;
+            tx.commit()?;
+            Ok(true)
+        })
+        .await?
+        .then_some(Json(saved))
+        .ok_or_else(|| AppError::bad("default_role names a role that doesn't exist"))
+}
+
+pub async fn get_roles(State(st): State<AppState>, u: User) -> AppResult<Json<Vec<Role>>> {
+    if !(u.can(builtin::MANAGE_ROLES) || u.can(builtin::MANAGE_USERS)) {
+        return Err(AppError::forbidden());
+    }
+    Ok(Json(st.db.run(|c| db::roles(c)).await?))
+}
+
+fn valid_role_name(n: &str) -> bool {
+    (2..=32).contains(&n.len())
+        && n.bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+}
+
+pub async fn put_role(
+    State(st): State<AppState>,
+    u: User,
+    Path(name): Path<String>,
+    Json(req): Json<RoleUpdate>,
+) -> AppResult<Json<Role>> {
+    u.require(builtin::MANAGE_ROLES)?;
+    if !valid_role_name(&name) {
+        return Err(AppError::bad("role names are 2 to 32 of a-z, 0-9, _"));
+    }
+    if name == roles::ADMIN {
+        return Err(AppError::bad("the admin role always has every permission"));
+    }
+    if req.permissions.len() > 256 {
+        return Err(AppError::bad("too many permissions"));
+    }
+    let permissions = req
+        .permissions
+        .into_iter()
+        .map(Permission::new)
+        .collect::<Result<_, _>>()
+        .map_err(|e| AppError::bad(e.to_string()))?;
+    let uid = u.row.id.clone();
+    let role = Role {
+        name: name.clone(),
+        permissions,
+        builtin: false,
+    };
+    let r = role.clone();
+    let saved = st
+        .db
+        .run(move |c| {
+            let tx = c.transaction()?;
+            db::put_role(&tx, &r)?;
+            db::audit(&tx, Some(&uid), "role.update", &r.name, "")?;
+            let saved = db::role(&tx, &r.name)?;
+            tx.commit()?;
+            Ok(saved)
+        })
+        .await?;
+    saved.map(Json).ok_or_else(AppError::internal)
+}
+
+pub async fn delete_role(
+    State(st): State<AppState>,
+    u: User,
+    Path(name): Path<String>,
+) -> AppResult<StatusCode> {
+    u.require(builtin::MANAGE_ROLES)?;
+    let uid = u.row.id.clone();
+    let res = st
+        .db
+        .run(move |c| {
+            let tx = c.transaction()?;
+            let Some(r) = db::role(&tx, &name)? else {
+                return Ok(Err(AppError::not_found()));
+            };
+            if r.builtin {
+                return Ok(Err(AppError::bad(
+                    "built-in roles can be edited but not deleted",
+                )));
+            }
+            if db::users_in_role(&tx, &name)? > 0 || db::settings(&tx)?.default_role == name {
+                return Ok(Err(AppError::new(
+                    ErrorCode::Conflict,
+                    "the role is still in use",
+                )));
+            }
+            db::delete_role(&tx, &name)?;
+            db::audit(&tx, Some(&uid), "role.delete", &name, "")?;
+            tx.commit()?;
+            Ok(Ok(()))
+        })
+        .await?;
+    res.map(|()| StatusCode::NO_CONTENT)
+}
+
+fn summary(c: &rusqlite::Connection, u: UserRow) -> Result<UserSummary, db::DbError> {
+    Ok(UserSummary {
+        private_files_used: db::private_files_used(c, &u.id)?,
+        last_seen: db::last_seen(c, &u.id)?,
+        id: u.id,
+        username: u.username,
+        role: u.role,
+        suspended: u.suspended,
+        trusted: u.trusted,
+        private_files_quota: u.private_files_quota,
+        private_notes_quota: u.private_notes_quota,
+        bonus_bytes: u.bonus_bytes,
+        created: u.created,
+    })
+}
+
+pub async fn get_users(State(st): State<AppState>, u: User) -> AppResult<Json<Vec<UserSummary>>> {
+    if !(u.can(builtin::MANAGE_USERS) || u.can(builtin::MODERATE_USERS)) {
+        return Err(AppError::forbidden());
+    }
+    let v = st
+        .db
+        .run(|c| db::users(c)?.into_iter().map(|u| summary(c, u)).collect())
+        .await?;
+    Ok(Json(v))
+}
+
+pub async fn create_user(
+    State(st): State<AppState>,
+    u: User,
+    Json(req): Json<CreateUser>,
+) -> AppResult<(StatusCode, Json<UserSummary>)> {
+    u.require(builtin::MANAGE_USERS)?;
+    if !valid_username(&req.username) {
+        return Err(AppError::bad("usernames are 3 to 32 of a-z, 0-9, _ - ."));
+    }
+    if !valid_password(&req.password) {
+        return Err(AppError::bad("passwords are 10 to 256 characters"));
+    }
+    let hash = st
+        .passwords
+        .hash(req.password)
+        .await
+        .ok_or_else(AppError::internal)?;
+    let actor = u.row.id.clone();
+    let res = st
+        .db
+        .run(move |c| {
+            let tx = c.transaction()?;
+            let role = match req.role {
+                Some(r) => r,
+                None => db::settings(&tx)?.default_role,
+            };
+            if db::role(&tx, &role)?.is_none() {
+                return Ok(Err(AppError::bad("no such role")));
+            }
+            let row = UserRow {
+                id: new_id(),
+                username: req.username,
+                password_hash: hash,
+                role,
+                private_files_quota: None,
+                private_notes_quota: None,
+                bonus_bytes: 0,
+                suspended: false,
+                trusted: false,
+                created: db::now(),
+            };
+            if !db::insert_user(&tx, &row)? {
+                return Ok(Err(AppError::new(
+                    ErrorCode::Conflict,
+                    "that username is taken",
+                )));
+            }
+            db::audit(&tx, Some(&actor), "user.create", &row.id, &row.username)?;
+            let s = summary(&tx, row)?;
+            tx.commit()?;
+            Ok(Ok(s))
+        })
+        .await?;
+    res.map(|s| (StatusCode::CREATED, Json(s)))
+}
+
+pub async fn update_user(
+    State(st): State<AppState>,
+    u: User,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateUser>,
+) -> AppResult<Json<UserSummary>> {
+    let admin = u.can(builtin::MANAGE_USERS);
+    let touches_admin_fields = req.role.is_some()
+        || req.password.is_some()
+        || req.private_files_quota.is_some()
+        || req.private_notes_quota.is_some()
+        || req.bonus_bytes.is_some();
+    if touches_admin_fields && !admin {
+        return Err(AppError::forbidden());
+    }
+    if !admin && !u.can(builtin::MODERATE_USERS) {
+        return Err(AppError::forbidden());
+    }
+    let new_hash = match &req.password {
+        Some(p) if !valid_password(p) => {
+            return Err(AppError::bad("passwords are 10 to 256 characters"))
+        }
+        Some(p) => Some(
+            st.passwords
+                .hash(p.clone())
+                .await
+                .ok_or_else(AppError::internal)?,
+        ),
+        None => None,
+    };
+    let actor = u.row.id.clone();
+    let res = st
+        .db
+        .run(move |c| {
+            let tx = c.transaction()?;
+            let Some(mut row) = db::user_by_id(&tx, &id)? else {
+                return Ok(Err(AppError::not_found()));
+            };
+            let target_role = db::role(&tx, &row.role)?;
+            // Moderators can't act on anyone who can manage users.
+            if !admin
+                && target_role
+                    .as_ref()
+                    .is_some_and(|r| r.allows(builtin::MANAGE_USERS))
+            {
+                return Ok(Err(AppError::forbidden()));
+            }
+            let mut sign_out = false;
+            if let Some(role) = req.role {
+                if db::role(&tx, &role)?.is_none() {
+                    return Ok(Err(AppError::bad("no such role")));
+                }
+                row.role = role;
+                sign_out = true;
+            }
+            if let Some(s) = req.suspended {
+                row.suspended = s;
+                sign_out |= s;
+            }
+            if let Some(t) = req.trusted {
+                row.trusted = t;
+            }
+            if let Some(h) = new_hash {
+                row.password_hash = h;
+                sign_out = true;
+            }
+            if let Some(q) = req.private_files_quota {
+                row.private_files_quota = q;
+            }
+            if let Some(q) = req.private_notes_quota {
+                row.private_notes_quota = q;
+            }
+            if let Some(b) = req.bonus_bytes {
+                row.bonus_bytes = b;
+            }
+            db::update_user(&tx, &row)?;
+            // Never leave the server without an active user who can manage
+            // users and roles.
+            if db::active_users_with(&tx, builtin::MANAGE_USERS)? == 0
+                || db::active_users_with(&tx, builtin::MANAGE_ROLES)? == 0
+            {
+                return Ok(Err(AppError::new(
+                    ErrorCode::Conflict,
+                    "that would leave the server without an admin",
+                )));
+            }
+            if sign_out {
+                db::delete_user_sessions(&tx, &row.id)?;
+            }
+            db::audit(&tx, Some(&actor), "user.update", &row.id, &row.username)?;
+            let s = summary(&tx, row)?;
+            tx.commit()?;
+            Ok(Ok(s))
+        })
+        .await?;
+    res.map(Json)
+}
+
+#[derive(Deserialize)]
+pub struct AuditQuery {
+    before: Option<i64>,
+    limit: Option<u32>,
+}
+
+pub async fn get_audit(
+    State(st): State<AppState>,
+    u: User,
+    Query(q): Query<AuditQuery>,
+) -> AppResult<Json<Vec<AuditEntry>>> {
+    u.require(builtin::AUDIT)?;
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    Ok(Json(
+        st.db
+            .run(move |c| db::audit_entries(c, q.before, limit))
+            .await?,
+    ))
+}
