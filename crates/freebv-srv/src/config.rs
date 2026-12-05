@@ -152,7 +152,8 @@ mod tests {
             if p.extension().is_none_or(|x| x != "md") {
                 continue;
             }
-            let text = std::fs::read_to_string(&p).unwrap();
+            // Windows checkouts may have CRLF line ends.
+            let text = std::fs::read_to_string(&p).unwrap().replace("\r\n", "\n");
             for block in text.split("```toml\n").skip(1) {
                 let body = block.split("```").next().unwrap();
                 if let Err(e) = toml::from_str::<Config>(body) {
