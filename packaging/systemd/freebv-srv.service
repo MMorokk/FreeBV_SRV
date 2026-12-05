@@ -1,0 +1,30 @@
+[Unit]
+Description=FreeBV server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=freebv
+Group=freebv
+ExecStart=/usr/local/bin/freebv-srv --config /etc/freebv-srv.toml --data-dir /var/lib/freebv-srv serve
+Restart=on-failure
+StateDirectory=freebv-srv
+# Hardening: the server only needs its data directory and the network.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target
