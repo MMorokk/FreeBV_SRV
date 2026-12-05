@@ -24,3 +24,34 @@ Deduplication must not let someone who only knows a file's hash read it. So:
   the user can see, or a file they uploaded themselves).
 - Uploading can skip the bytes only when the user can already read that blob.
   Otherwise the bytes must be sent, even though the server keeps a single copy.
+
+## Devices
+
+A device is one product (a laptop model, a console) with its boardviews and
+PDFs. It is the same record the FreeBV app keeps locally
+(`freebv_proto::Device`), so it moves between the app and a server unchanged;
+its id is a ULID the app chose, so the same device keeps one id everywhere.
+
+Each device has an owner and a visibility:
+
+| Visibility | Listed and searchable by | Opened by | Files downloadable by |
+| --- | --- | --- | --- |
+| Private | the owner | the owner | the owner |
+| Unlisted | the owner | anyone who can read the server and has the id | the same, naming the device (`?device=<id>`) |
+| Public | everyone who can read the server | the same | the same |
+
+"Can read the server" means a role with `content.read`, or nobody signed in
+on a public server that allows anonymous reading.
+
+- Adding a public or unlisted device needs `content.upload`; a private one
+  needs `private.files`, and the server must keep private files.
+- Every file must already be on the server and readable by the person adding
+  it. The server fills in the real file sizes, the author and the times.
+- On a server that takes open licences only, every file of a public or
+  unlisted device must carry an open licence.
+- The owner can change or delete a device. Moderators can change or delete
+  public and unlisted ones, never private ones. Every change is in the audit
+  log.
+- Search for now matches words in the name, brand, model, board number, tags
+  and file names. Search of parts, nets and PDF text comes with the search
+  index.

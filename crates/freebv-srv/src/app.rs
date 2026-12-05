@@ -19,7 +19,7 @@ use crate::auth::{token_hash, PasswordPool};
 use crate::db::{self, Db, UserRow};
 use crate::error::{AppError, AppResult};
 use crate::storage::{Storage, StorageConfig};
-use crate::{join, routes, storage_move};
+use crate::{devices, join, routes, storage_move};
 
 /// Largest JSON request body.
 pub const JSON_LIMIT: usize = 1 << 20;
@@ -255,6 +255,13 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/join-requests", get(join::list_joins))
         .route("/admin/join-requests/{id}", post(join::review_join))
         .route("/blobs/missing", post(routes::blobs_missing))
+        .route("/devices", get(devices::list).post(devices::create))
+        .route(
+            "/devices/{id}",
+            get(devices::get)
+                .put(devices::update)
+                .delete(devices::delete),
+        )
         .route(
             "/admin/settings",
             get(routes::get_settings).put(routes::put_settings),

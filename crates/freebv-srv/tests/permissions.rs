@@ -50,6 +50,24 @@ fn cases() -> Vec<Case> {
         },
         Case {
             method: M::GET,
+            path: "/devices",
+            body: None,
+            allowed: &["admin", "moderator", "uploader", "reader"],
+        },
+        Case {
+            method: M::POST,
+            path: "/devices",
+            body: Some(|| {
+                serde_json::to_value(freebv_api::device::SaveDevice {
+                    device: freebv_api::device::Device::new("matrix"),
+                    visibility: freebv_api::device::Visibility::Public,
+                })
+                .unwrap()
+            }),
+            allowed: &["admin", "moderator", "uploader"],
+        },
+        Case {
+            method: M::GET,
             path: "/admin/settings",
             body: None,
             allowed: &["admin"],

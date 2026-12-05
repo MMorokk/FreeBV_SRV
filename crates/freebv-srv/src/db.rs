@@ -148,6 +148,26 @@ ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE users ADD COLUMN totp_last_step INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE sessions ADD COLUMN mfa_at INTEGER;             -- last code check
 "#,
+    r#"
+CREATE TABLE devices (
+    id          TEXT PRIMARY KEY,                -- ULID chosen by the app
+    owner       TEXT REFERENCES users(id) ON DELETE SET NULL,
+    visibility  TEXT NOT NULL CHECK (visibility IN ('private', 'unlisted', 'public')),
+    search      TEXT NOT NULL,                   -- lowercase words it is found by
+    json        TEXT NOT NULL,                   -- freebv_proto::Device
+    updated_ms  INTEGER NOT NULL
+) STRICT;
+CREATE INDEX devices_listed ON devices(visibility, updated_ms, id);
+CREATE INDEX devices_owner ON devices(owner, updated_ms, id);
+
+-- Files of a device, for access checks and to keep blobs alive.
+CREATE TABLE device_files (
+    device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    hash      BLOB NOT NULL REFERENCES blobs(hash) ON DELETE CASCADE,
+    PRIMARY KEY (device_id, hash)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX device_files_hash ON device_files(hash);
+"#,
 ];
 
 /// The database.
@@ -460,14 +480,187 @@ pub fn add_blob_ref(
 
 /// Whether `user` may read `hash` directly. Devices will add more ways to
 /// get access; for now only uploaders can.
+/// Whether `user` may read a blob without naming a device: they uploaded
+/// it, or it is a file of a public device or of one of their own.
 pub fn can_read_blob(c: &Connection, hash: &BlobHash, user: &str) -> Result<bool, DbError> {
     Ok(c.query_row(
-        "SELECT 1 FROM blob_refs WHERE hash = ?1 AND user_id = ?2",
+        "SELECT 1 FROM blob_refs WHERE hash = ?1 AND user_id = ?2
+         UNION ALL
+         SELECT 1 FROM device_files f JOIN devices d ON d.id = f.device_id
+         WHERE f.hash = ?1 AND (d.visibility = 'public' OR d.owner = ?2)
+         LIMIT 1",
         params![hash.as_bytes().as_slice(), user],
         |_| Ok(()),
     )
     .optional()?
     .is_some())
+}
+
+/// Whether a blob is a file of some public device.
+pub fn is_public_blob(c: &Connection, hash: &BlobHash) -> Result<bool, DbError> {
+    Ok(c.query_row(
+        "SELECT 1 FROM device_files f JOIN devices d ON d.id = f.device_id
+         WHERE f.hash = ?1 AND d.visibility = 'public' LIMIT 1",
+        [hash.as_bytes().as_slice()],
+        |_| Ok(()),
+    )
+    .optional()?
+    .is_some())
+}
+
+/// Whether a blob is a file of `device` and that device is readable by
+/// `user` (`None`: someone not signed in): public or unlisted, or theirs.
+pub fn blob_in_device(
+    c: &Connection,
+    hash: &BlobHash,
+    device: &str,
+    user: Option<&str>,
+) -> Result<bool, DbError> {
+    Ok(c.query_row(
+        "SELECT 1 FROM device_files f JOIN devices d ON d.id = f.device_id
+         WHERE f.hash = ?1 AND d.id = ?2
+           AND (d.visibility IN ('public', 'unlisted') OR d.owner = ?3)",
+        params![hash.as_bytes().as_slice(), device, user],
+        |_| Ok(()),
+    )
+    .optional()?
+    .is_some())
+}
+
+// ---- devices ------------------------------------------------------------
+
+/// A stored device.
+#[derive(Debug, Clone)]
+pub struct DeviceRow {
+    pub device: freebv_api::device::Device,
+    pub visibility: freebv_api::device::Visibility,
+    pub owner_id: Option<String>,
+    pub owner_name: String,
+}
+
+fn device_from_row(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(String, String, Option<String>, String)> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+    ))
+}
+
+fn parse_device(
+    (json, vis, owner_id, owner_name): (String, String, Option<String>, String),
+) -> Result<DeviceRow, DbError> {
+    Ok(DeviceRow {
+        device: serde_json::from_str(&json).map_err(|e| DbError::Corrupt(e.to_string()))?,
+        visibility: freebv_api::device::Visibility::parse(&vis)
+            .ok_or_else(|| DbError::Corrupt(format!("visibility {vis:?}")))?,
+        owner_id,
+        owner_name,
+    })
+}
+
+const DEVICE_COLS: &str = "d.json, d.visibility, d.owner, u.username \
+    FROM devices d LEFT JOIN users u ON u.id = d.owner";
+
+pub fn device(c: &Connection, id: &str) -> Result<Option<DeviceRow>, DbError> {
+    c.query_row(
+        &format!("SELECT {DEVICE_COLS} WHERE d.id = ?1"),
+        [id],
+        device_from_row,
+    )
+    .optional()?
+    .map(parse_device)
+    .transpose()
+}
+
+/// Adds or replaces a device and its file list.
+pub fn put_device(
+    c: &mut Connection,
+    d: &freebv_api::device::Device,
+    visibility: freebv_api::device::Visibility,
+    owner: Option<&str>,
+) -> Result<(), DbError> {
+    let json = serde_json::to_string(d).map_err(|e| DbError::Corrupt(e.to_string()))?;
+    let id = d.id.to_string();
+    let tx = c.transaction()?;
+    tx.execute(
+        "INSERT INTO devices (id, owner, visibility, search, json, updated_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(id) DO UPDATE SET owner = ?2, visibility = ?3, search = ?4,
+             json = ?5, updated_ms = ?6",
+        params![
+            id,
+            owner,
+            visibility.as_str(),
+            freebv_api::device::search_text(d),
+            json,
+            d.meta.updated_ms as i64
+        ],
+    )?;
+    tx.execute("DELETE FROM device_files WHERE device_id = ?1", [&id])?;
+    for f in &d.files {
+        tx.execute(
+            "INSERT INTO device_files (device_id, hash) VALUES (?1, ?2)",
+            params![id, f.blob.as_bytes().as_slice()],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn delete_device(c: &Connection, id: &str) -> Result<bool, DbError> {
+    Ok(c.execute("DELETE FROM devices WHERE id = ?1", [id])? > 0)
+}
+
+/// Devices `viewer` may list, newest change first: public ones and their
+/// own (only their own with `mine`). `words` must all appear in the search
+/// text. `after` is the (updated_ms, id) of the last row of the previous
+/// page.
+pub fn list_devices(
+    c: &Connection,
+    viewer: Option<&str>,
+    mine: bool,
+    words: &[String],
+    after: Option<(i64, String)>,
+    limit: u32,
+) -> Result<Vec<DeviceRow>, DbError> {
+    let mut sql = format!("SELECT {DEVICE_COLS} WHERE ");
+    let mut args: Vec<rusqlite::types::Value> = Vec::new();
+    let arg = |v: rusqlite::types::Value, args: &mut Vec<_>| {
+        args.push(v);
+        format!("?{}", args.len())
+    };
+    use rusqlite::types::Value as V;
+    let me = viewer.map(|v| V::Text(v.to_owned())).unwrap_or(V::Null);
+    if mine {
+        let p = arg(me, &mut args);
+        sql += &format!("d.owner = {p}");
+    } else {
+        let p = arg(me, &mut args);
+        sql += &format!("(d.visibility = 'public' OR d.owner = {p})");
+    }
+    for w in words {
+        let esc = w
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let p = arg(V::Text(format!("%{esc}%")), &mut args);
+        sql += &format!(" AND d.search LIKE {p} ESCAPE '\\'");
+    }
+    if let Some((t, id)) = after {
+        let pt = arg(V::Integer(t), &mut args);
+        let pi = arg(V::Text(id), &mut args);
+        sql += &format!(" AND (d.updated_ms < {pt} OR (d.updated_ms = {pt} AND d.id < {pi}))");
+    }
+    let pl = arg(V::Integer(i64::from(limit)), &mut args);
+    sql += &format!(" ORDER BY d.updated_ms DESC, d.id DESC LIMIT {pl}");
+    let mut st = c.prepare(&sql)?;
+    let rows = st
+        .query_map(rusqlite::params_from_iter(args), device_from_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter().map(parse_device).collect()
 }
 
 /// Bytes of private files a user holds (original sizes).

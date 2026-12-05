@@ -149,6 +149,52 @@ fn probe_pin_setup_upload_download() {
     })
     .unwrap();
 
+    // Devices: add one with the uploaded board, find it, fetch it, change
+    // it, download its file through it, delete it.
+    {
+        use freebv_api::device::{
+            Device, DeviceFile, DeviceQuery, FileKind, Licence, SaveDevice, Visibility,
+        };
+        let mut d = Device::new("Test laptop");
+        d.board_number = "820-00000".into();
+        d.files.push(DeviceFile {
+            blob: stored.hash,
+            name: "board.brd".into(),
+            size: 0,
+            kind: FileKind::Boardview,
+            licence: Licence::OwnWork,
+            label: "rev 1".into(),
+        });
+        let mut save = SaveDevice {
+            device: d,
+            visibility: Visibility::Unlisted,
+        };
+        let made = c.create_device(&save).unwrap();
+        assert_eq!(made.device.files[0].size, stored.size);
+        let found = c
+            .devices(&DeviceQuery {
+                q: Some("820-00000".into()),
+                mine: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(found.devices.len(), 1);
+        assert_eq!(found.devices[0].boardviews, 1);
+        assert_eq!(
+            c.device(&save.device.id).unwrap().device.name,
+            "Test laptop"
+        );
+        save.device.name = "Test laptop 2".into();
+        save.visibility = Visibility::Public;
+        assert!(c.update_device(&save).unwrap().can_edit);
+        let via = dir.path().join("via-device.brd");
+        c.download_from(&stored.hash, Some(&save.device.id), &via, 10 << 20)
+            .unwrap();
+        assert_eq!(std::fs::read(&via).unwrap(), std::fs::read(&src).unwrap());
+        c.delete_device(&save.device.id).unwrap();
+        assert!(c.device(&save.device.id).is_err());
+    }
+
     // Invites and join requests.
     assert!(c.info().unwrap().join_questions.is_empty());
     st.join_mode = freebv_api::settings::JoinMode::PublicWithApproval;
