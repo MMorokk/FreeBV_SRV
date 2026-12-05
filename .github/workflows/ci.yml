@@ -29,6 +29,27 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+  s3:
+    name: S3 storage against an S3 emulator
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # MinIO no longer publishes images, so the S3 API is served by moto,
+      # a widely used S3 emulator. Production providers are not emulated.
+      - name: Start S3 emulator
+        run: |
+          python3 -m pip install --quiet 'moto[server]'
+          nohup moto_server -H 127.0.0.1 -p 9000 > /tmp/moto.log 2>&1 &
+          for i in $(seq 30); do curl -sf http://127.0.0.1:9000/ >/dev/null && break; sleep 1; done
+          curl -sf -X PUT http://127.0.0.1:9000/freebv
+      - name: Test
+        env:
+          FREEBV_TEST_S3_ENDPOINT: http://127.0.0.1:9000
+          FREEBV_REQUIRE_S3: "1"
+        run: cargo test -p freebv-srv --test storage --locked s3_
+
   lint:
     name: Format and Clippy
     runs-on: ubuntu-latest
@@ -65,3 +86,32 @@ jobs:
           toolchain: ${{ steps.msrv.outputs.v }}
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets --locked
+
+  bench:
+    name: Benchmarks against main
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Base and PR run back to back on the same machine.
+      - name: Benchmark main
+        run: |
+          git checkout -q ${{ github.event.pull_request.base.sha }}
+          if cargo bench --workspace --bench blobs --no-run 2>/dev/null; then
+            cargo bench --workspace --bench blobs -- --save-baseline main
+          else
+            echo "main has no benchmarks yet"; touch /tmp/no-base
+          fi
+      - name: Benchmark this PR
+        run: |
+          git checkout -q ${{ github.sha }}
+          if [ -f /tmp/no-base ]; then
+            cargo bench --workspace --bench blobs
+          else
+            cargo bench --workspace --bench blobs -- --baseline main
+            python3 scripts/bench-compare.py 0.10
+          fi

@@ -3,4 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod db;
+pub mod jobs;
+pub mod storage;
+
 pub use freebv_api as api;
