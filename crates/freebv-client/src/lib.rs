@@ -181,7 +181,8 @@ fn check(res: Response) -> Result<Response> {
 /// nothing.
 const COMPRESS_FROM: u64 = 4096;
 
-/// A connection to one server.
+/// A connection to one server. Cheap to clone; clones share connections.
+#[derive(Clone)]
 pub struct Client {
     base: String,
     http: reqwest::blocking::Client,
