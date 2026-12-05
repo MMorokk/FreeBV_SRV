@@ -380,7 +380,7 @@ pub async fn get_blob(
         HeaderValue::from_static(row.encoding.as_str()),
     );
     h.insert(blob::SIZE_HEADER, val(row.size.to_string())?);
-    h.insert(blob::HASH_HEADER, val(hash.to_hex())?);
+    h.insert(blob::HASH_HEADER, val(hash.to_string())?);
     h.insert(
         axum::http::header::CONTENT_LENGTH,
         val(row.stored_size.to_string())?,

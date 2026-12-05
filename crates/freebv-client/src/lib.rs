@@ -348,7 +348,7 @@ impl Client {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned)
         };
-        if header(blob::HASH_HEADER).as_deref() != Some(hash.to_hex().as_str()) {
+        if header(blob::HASH_HEADER).as_deref() != Some(hash.to_string().as_str()) {
             return Err(ClientError::Protocol("wrong or missing hash header".into()));
         }
         let enc = header(blob::ENCODING_HEADER)

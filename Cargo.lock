@@ -789,6 +789,7 @@ dependencies = [
 name = "freebv-api"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "freebv-proto",
  "serde",
  "serde_json",
  "thiserror",
@@ -812,6 +813,17 @@ dependencies = [
  "thiserror",
  "tokio",
  "zstd",
+]
+
+[[package]]
+name = "freebv-proto"
+version = "0.1.0-alpha.2"
+source = "git+https://github.com/MMorokk/FreeBV?rev=a6e102335e3c305d89064b8ddb333b99054f9d74#a6e102335e3c305d89064b8ddb333b99054f9d74"
+dependencies = [
+ "blake3",
+ "getrandom 0.2.17",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
