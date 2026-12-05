@@ -24,7 +24,10 @@ use std::time::Duration;
 
 pub use freebv_api as api;
 use freebv_api::admin::{AuditEntry, CreateUser, RoleUpdate, UpdateUser, UserSummary};
-use freebv_api::auth::{LoginRequest, Me, Session, SetupRequest};
+use freebv_api::auth::{
+    DisableTwoFactor, LoginRequest, Me, PasswordCheck, Session, SetupRequest, TotpCode,
+    TwoFactorSecret,
+};
 use freebv_api::blob::{self, BlobStored, Encoding, MissingRequest, MissingResponse};
 use freebv_api::info::ServerInfo;
 use freebv_api::perm::Role;
@@ -264,7 +267,16 @@ impl Client {
         Ok(s.user)
     }
 
-    pub fn login(&mut self, username: &str, password: &str, device_name: &str) -> Result<Me> {
+    /// Signs in. `totp` is the authenticator code for accounts with
+    /// two-factor sign-in; without it they fail with
+    /// [`ErrorCode::TwoFactorRequired`], so the app can ask and retry.
+    pub fn login(
+        &mut self,
+        username: &str,
+        password: &str,
+        totp: Option<&str>,
+        device_name: &str,
+    ) -> Result<Me> {
         let s: Session = self.call(
             Method::POST,
             "/auth/login",
@@ -272,6 +284,7 @@ impl Client {
                 username: username.to_owned(),
                 password: password.to_owned(),
                 device_name: device_name.to_owned(),
+                totp: totp.map(str::to_owned),
             },
         )?;
         self.token = Some(s.token);
@@ -286,6 +299,43 @@ impl Client {
 
     pub fn me(&self) -> Result<Me> {
         self.get("/me")
+    }
+
+    /// Starts turning on two-factor sign-in; show the secret or its QR code.
+    pub fn two_factor_begin(&self, password: &str) -> Result<TwoFactorSecret> {
+        self.call(
+            Method::POST,
+            "/me/two-factor/begin",
+            &PasswordCheck {
+                password: password.to_owned(),
+            },
+        )
+    }
+
+    /// Finishes turning it on with a code from the authenticator app.
+    pub fn two_factor_enable(&self, code: &str) -> Result<()> {
+        let r = self
+            .req(Method::POST, "/me/two-factor/enable")
+            .json(&TotpCode {
+                code: code.to_owned(),
+            });
+        check(self.send(r)?).map(drop)
+    }
+
+    pub fn two_factor_disable(&self, password: &str, code: &str) -> Result<()> {
+        let body = DisableTwoFactor {
+            password: password.to_owned(),
+            code: code.to_owned(),
+        };
+        check(self.send(self.req(Method::POST, "/me/two-factor/disable").json(&body))?).map(drop)
+    }
+
+    /// Renews the two-factor check that admin work needs every 12 hours.
+    pub fn two_factor_check(&self, code: &str) -> Result<()> {
+        let r = self.req(Method::POST, "/auth/two-factor").json(&TotpCode {
+            code: code.to_owned(),
+        });
+        check(self.send(r)?).map(drop)
     }
 
     // ---- blobs ----

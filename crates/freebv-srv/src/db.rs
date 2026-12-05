@@ -142,6 +142,12 @@ CREATE TABLE join_requests (
 CREATE INDEX join_requests_state ON join_requests(state, created);
 CREATE INDEX join_requests_name ON join_requests(username) WHERE state = 'pending';
 "#,
+    r#"
+ALTER TABLE users ADD COLUMN totp_secret BLOB;              -- pending or active
+ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN totp_last_step INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sessions ADD COLUMN mfa_at INTEGER;             -- last code check
+"#,
 ];
 
 /// The database.
@@ -470,10 +476,11 @@ pub struct UserRow {
     pub suspended: bool,
     pub trusted: bool,
     pub created: i64,
+    pub totp_enabled: bool,
 }
 
 const USER_COLS: &str = "id, username, password_hash, role, private_files_quota, \
-    private_notes_quota, bonus_bytes, suspended, trusted, created";
+    private_notes_quota, bonus_bytes, suspended, trusted, created, totp_enabled";
 
 fn user_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<UserRow> {
     Ok(UserRow {
@@ -487,6 +494,7 @@ fn user_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<UserRow> {
         suspended: r.get::<_, i64>(7)? != 0,
         trusted: r.get::<_, i64>(8)? != 0,
         created: r.get(9)?,
+        totp_enabled: r.get::<_, i64>(10)? != 0,
     })
 }
 
@@ -589,20 +597,30 @@ pub fn insert_session(
     Ok(())
 }
 
-/// The session's user and when it was last used.
-pub fn session(c: &Connection, token_hash: &[u8; 32]) -> Result<Option<(UserRow, i64)>, DbError> {
+/// A session: its user, when it was last used, and when a two-factor code
+/// was last checked on it.
+pub fn session(
+    c: &Connection,
+    token_hash: &[u8; 32],
+) -> Result<Option<(UserRow, i64, Option<i64>)>, DbError> {
     let cols = USER_COLS
         .split(", ")
         .map(|col| format!("u.{}", col.trim()))
         .collect::<Vec<_>>();
     Ok(c.query_row(
         &format!(
-            "SELECT {}, s.last_used FROM sessions s JOIN users u ON u.id = s.user_id
+            "SELECT {}, s.last_used, s.mfa_at FROM sessions s JOIN users u ON u.id = s.user_id
                  WHERE s.token_hash = ?1",
             cols.join(", ")
         ),
         [token_hash.as_slice()],
-        |r| Ok((user_from_row(r)?, r.get::<_, i64>(10)?)),
+        |r| {
+            Ok((
+                user_from_row(r)?,
+                r.get::<_, i64>(11)?,
+                r.get::<_, Option<i64>>(12)?,
+            ))
+        },
     )
     .optional()?)
 }
@@ -865,6 +883,46 @@ pub fn decide_join(
         "UPDATE join_requests SET state = ?2, message = ?3, decided = ?4, decided_by = ?5,
             password_hash = '' WHERE id = ?1",
         params![id, state_str(state), message, now(), by],
+    )?;
+    Ok(())
+}
+
+// ---- two-factor ---------------------------------------------------------
+
+/// The user's TOTP secret (pending or active) and last accepted step.
+pub fn totp(c: &Connection, user: &str) -> Result<(Option<Vec<u8>>, u64), DbError> {
+    Ok(c.query_row(
+        "SELECT totp_secret, totp_last_step FROM users WHERE id = ?1",
+        [user],
+        |r| Ok((r.get::<_, Option<Vec<u8>>>(0)?, r.get::<_, i64>(1)? as u64)),
+    )?)
+}
+
+pub fn set_totp(
+    c: &Connection,
+    user: &str,
+    secret: Option<&[u8]>,
+    enabled: bool,
+) -> Result<(), DbError> {
+    c.execute(
+        "UPDATE users SET totp_secret = ?2, totp_enabled = ?3, totp_last_step = 0 WHERE id = ?1",
+        params![user, secret, enabled as i64],
+    )?;
+    Ok(())
+}
+
+pub fn set_totp_step(c: &Connection, user: &str, step: u64) -> Result<(), DbError> {
+    c.execute(
+        "UPDATE users SET totp_last_step = ?2 WHERE id = ?1",
+        params![user, step as i64],
+    )?;
+    Ok(())
+}
+
+pub fn set_session_mfa(c: &Connection, token_hash: &[u8; 32]) -> Result<(), DbError> {
+    c.execute(
+        "UPDATE sessions SET mfa_at = ?2 WHERE token_hash = ?1",
+        params![token_hash.as_slice(), now()],
     )?;
     Ok(())
 }

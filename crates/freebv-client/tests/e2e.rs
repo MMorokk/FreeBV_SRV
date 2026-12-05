@@ -69,6 +69,22 @@ fn probe_pin_setup_upload_download() {
         .setup(&s.setup_token, "morok", "correct horse battery")
         .unwrap();
     assert_eq!(me.role, "admin");
+    // Admin work needs two-factor sign-in.
+    let e = c.settings().unwrap_err();
+    assert_eq!(e.code(), Some(freebv_api::ErrorCode::TwoFactorRequired));
+    let tf = c.two_factor_begin("correct horse battery").unwrap();
+    assert!(tf.otpauth_url.starts_with("otpauth://totp/"));
+    let secret = freebv_srv::totp::unbase32(&tf.secret).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    c.two_factor_enable(&format!(
+        "{:06}",
+        freebv_srv::totp::code_at(&secret, now / 30)
+    ))
+    .unwrap();
+    assert!(c.me().unwrap().two_factor);
 
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("board.brd");

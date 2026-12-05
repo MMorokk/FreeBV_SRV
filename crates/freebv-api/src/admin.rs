@@ -15,6 +15,8 @@ pub struct UserSummary {
     pub private_files_quota: Option<u64>,
     pub private_notes_quota: Option<u64>,
     pub bonus_bytes: u64,
+    #[serde(default)]
+    pub two_factor: bool,
     pub created: i64,
     /// Unix seconds of the most recent request, if any session exists.
     pub last_seen: Option<i64>,
@@ -51,6 +53,10 @@ pub struct UpdateUser {
     pub private_notes_quota: Option<Option<u64>>,
     #[serde(default)]
     pub bonus_bytes: Option<u64>,
+    /// Turns off the user's two-factor sign-in, for someone who lost their
+    /// authenticator. Signs them out everywhere.
+    #[serde(default)]
+    pub reset_two_factor: bool,
 }
 
 /// `PUT /api/v1/admin/roles/{name}`.

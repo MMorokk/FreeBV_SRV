@@ -15,5 +15,6 @@ pub mod serve;
 pub mod setup;
 pub mod storage;
 pub mod tls;
+pub mod totp;
 
 pub use freebv_api as api;

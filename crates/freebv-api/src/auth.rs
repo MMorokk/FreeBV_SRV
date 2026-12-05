@@ -40,6 +40,11 @@ pub struct LoginRequest {
     /// Shown in the user's session list, such as "Bench PC".
     #[serde(default)]
     pub device_name: String,
+    /// The current code from the user's authenticator app, when they have
+    /// two-factor sign-in on. Without it such a login fails with
+    /// `two_factor_required`.
+    #[serde(default)]
+    pub totp: Option<String>,
 }
 
 /// Reply to a successful login or setup.
@@ -60,6 +65,40 @@ pub struct Me {
     pub permissions: Vec<String>,
     pub private_files_used: u64,
     pub private_files_quota: u64,
+    /// Two-factor sign-in is on for this account.
+    #[serde(default)]
+    pub two_factor: bool,
+}
+
+/// `POST /api/v1/me/two-factor/begin`: needs the password again, so a
+/// stolen session can't lock the owner out.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PasswordCheck {
+    pub password: String,
+}
+
+/// A new authenticator secret. It takes effect after
+/// `POST /api/v1/me/two-factor/enable` with a code from the app.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TwoFactorSecret {
+    /// Base32, for typing into an authenticator app.
+    pub secret: String,
+    /// `otpauth://` link, for a QR code.
+    pub otpauth_url: String,
+}
+
+/// A code from the authenticator app: `POST /api/v1/me/two-factor/enable`
+/// and `POST /api/v1/auth/two-factor` (re-check before admin work).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TotpCode {
+    pub code: String,
+}
+
+/// `POST /api/v1/me/two-factor/disable`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DisableTwoFactor {
+    pub password: String,
+    pub code: String,
 }
 
 #[cfg(test)]

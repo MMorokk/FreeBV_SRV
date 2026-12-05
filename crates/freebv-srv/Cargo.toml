@@ -17,6 +17,8 @@ clap = { version = "4", features = ["derive", "env"] }
 getrandom = "0.3"
 governor = "0.10"
 hex = "0.4"
+hmac = "0.12"
+sha1 = "0.10"
 hyper = { version = "1", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["server-auto", "server-graceful", "tokio", "service"] }
 rcgen = "0.14"

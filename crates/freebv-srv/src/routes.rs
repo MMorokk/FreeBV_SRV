@@ -6,7 +6,10 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use freebv_api::admin::{AuditEntry, CreateUser, RoleUpdate, UpdateUser, UserSummary};
-use freebv_api::auth::{valid_password, valid_username, LoginRequest, Me, Session, SetupRequest};
+use freebv_api::auth::{
+    valid_password, valid_username, DisableTwoFactor, LoginRequest, Me, PasswordCheck, Session,
+    SetupRequest, TotpCode, TwoFactorSecret,
+};
 use freebv_api::blob::{self, BlobStored, Encoding, MissingRequest, MissingResponse};
 use freebv_api::info::ServerInfo;
 use freebv_api::perm::{builtin, roles, Permission, Role};
@@ -19,7 +22,7 @@ use crate::app::{check_rate, AppState, ClientIp, MaybeUser, User};
 use crate::auth::{new_id, new_token, token_hash};
 use crate::db::{self, UserRow};
 use crate::error::{AppError, AppResult};
-use crate::setup;
+use crate::{setup, totp};
 
 // ---- public -------------------------------------------------------------
 
@@ -68,6 +71,7 @@ async fn me_for(st: &AppState, u: &User) -> AppResult<Me> {
         private_files_quota: quota_override
             .unwrap_or(default_quota)
             .saturating_add(bonus),
+        two_factor: u.row.totp_enabled,
     })
 }
 
@@ -98,6 +102,7 @@ pub(crate) async fn start_session(
         row,
         role,
         token_hash: th,
+        mfa_at: None,
     };
     Ok(Session {
         token,
@@ -133,6 +138,7 @@ pub async fn setup(
         suspended: false,
         trusted: true,
         created: db::now(),
+        totp_enabled: false,
     };
     let token = req.setup_token;
     let u = user.clone();
@@ -178,11 +184,173 @@ pub async fn login(
             "wrong username or password",
         ));
     };
+    if user.totp_enabled {
+        let Some(code) = req.totp else {
+            return Err(AppError::new(
+                ErrorCode::TwoFactorRequired,
+                "enter the code from your authenticator app",
+            ));
+        };
+        check_totp(&st, &user.id, &code).await?;
+    }
     let uid = user.id.clone();
+    let mfa = user.totp_enabled;
     st.db
         .run(move |c| db::audit(c, Some(&uid), "auth.login", "", &ip.to_string()))
         .await?;
-    Ok(Json(start_session(&st, user, req.device_name).await?))
+    let session = start_session(&st, user, req.device_name).await?;
+    if mfa {
+        let th = token_hash(&session.token);
+        st.db.run(move |c| db::set_session_mfa(c, &th)).await?;
+    }
+    Ok(Json(session))
+}
+
+/// Checks a code against the user's secret, with replay protection and a
+/// per-user attempt limit.
+async fn check_totp(st: &AppState, user: &str, code: &str) -> AppResult<()> {
+    check_rate(&st.login_by_name, &format!("2fa:{user}"))?;
+    let uid = user.to_owned();
+    let code = code.to_owned();
+    let ok = st
+        .db
+        .run(move |c| {
+            let (secret, last) = db::totp(c, &uid)?;
+            let Some(secret) = secret else {
+                return Ok(false);
+            };
+            let now = db::now().max(0) as u64;
+            match totp::verify(&secret, &code, now, last) {
+                Some(step) => {
+                    db::set_totp_step(c, &uid, step)?;
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
+        })
+        .await?;
+    if ok {
+        Ok(())
+    } else {
+        Err(AppError::new(
+            ErrorCode::TwoFactorRequired,
+            "that code is not right; try the next one",
+        ))
+    }
+}
+
+async fn check_password(st: &AppState, u: &User, password: String) -> AppResult<()> {
+    check_rate(&st.login_by_name, &u.row.username)?;
+    if st
+        .passwords
+        .verify(password, Some(u.row.password_hash.clone()))
+        .await
+    {
+        Ok(())
+    } else {
+        Err(AppError::new(ErrorCode::Unauthenticated, "wrong password"))
+    }
+}
+
+pub async fn two_factor_begin(
+    State(st): State<AppState>,
+    u: User,
+    Json(req): Json<PasswordCheck>,
+) -> AppResult<Json<TwoFactorSecret>> {
+    if u.row.totp_enabled {
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            "two-factor sign-in is already on",
+        ));
+    }
+    check_password(&st, &u, req.password).await?;
+    let secret = crate::auth::random::<20>();
+    let uid = u.row.id.clone();
+    let name = st
+        .db
+        .run(move |c| {
+            db::set_totp(c, &uid, Some(&secret), false)?;
+            Ok(db::settings(c)?.name)
+        })
+        .await?;
+    let b32 = totp::base32(&secret);
+    Ok(Json(TwoFactorSecret {
+        otpauth_url: totp::otpauth_url(&format!("FreeBV {name}"), &u.row.username, &b32),
+        secret: b32,
+    }))
+}
+
+pub async fn two_factor_enable(
+    State(st): State<AppState>,
+    u: User,
+    Json(req): Json<TotpCode>,
+) -> AppResult<StatusCode> {
+    if u.row.totp_enabled {
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            "two-factor sign-in is already on",
+        ));
+    }
+    check_totp(&st, &u.row.id, &req.code).await?;
+    let uid = u.row.id.clone();
+    let th = u.token_hash;
+    st.db
+        .run(move |c| {
+            let tx = c.transaction()?;
+            tx.execute("UPDATE users SET totp_enabled = 1 WHERE id = ?1", [&uid])?;
+            // Other sessions were signed in without the second factor.
+            tx.execute(
+                "DELETE FROM sessions WHERE user_id = ?1 AND token_hash != ?2",
+                rusqlite::params![uid, th.as_slice()],
+            )?;
+            db::set_session_mfa(&tx, &th)?;
+            db::audit(&tx, Some(&uid), "auth.two_factor_on", "", "")?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn two_factor_disable(
+    State(st): State<AppState>,
+    u: User,
+    Json(req): Json<DisableTwoFactor>,
+) -> AppResult<StatusCode> {
+    if !u.row.totp_enabled {
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            "two-factor sign-in is off",
+        ));
+    }
+    check_password(&st, &u, req.password).await?;
+    check_totp(&st, &u.row.id, &req.code).await?;
+    let uid = u.row.id.clone();
+    st.db
+        .run(move |c| {
+            db::set_totp(c, &uid, None, false)?;
+            db::audit(c, Some(&uid), "auth.two_factor_off", "", "")
+        })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Re-checks the second factor on this session, for admin work.
+pub async fn two_factor_check(
+    State(st): State<AppState>,
+    u: User,
+    Json(req): Json<TotpCode>,
+) -> AppResult<StatusCode> {
+    if !u.row.totp_enabled {
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            "two-factor sign-in is off",
+        ));
+    }
+    check_totp(&st, &u.row.id, &req.code).await?;
+    let th = u.token_hash;
+    st.db.run(move |c| db::set_session_mfa(c, &th)).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn logout(State(st): State<AppState>, u: User) -> AppResult<StatusCode> {
@@ -400,7 +568,7 @@ pub async fn get_blob(
 // ---- admin --------------------------------------------------------------
 
 pub async fn get_settings(State(st): State<AppState>, u: User) -> AppResult<Json<Settings>> {
-    u.require(builtin::MANAGE_SETTINGS)?;
+    u.require_admin(&st, builtin::MANAGE_SETTINGS).await?;
     Ok(Json(st.db.run(|c| db::settings(c)).await?))
 }
 
@@ -409,7 +577,7 @@ pub async fn put_settings(
     u: User,
     Json(s): Json<Settings>,
 ) -> AppResult<Json<Settings>> {
-    u.require(builtin::MANAGE_SETTINGS)?;
+    u.require_admin(&st, builtin::MANAGE_SETTINGS).await?;
     s.validate().map_err(|e| AppError::bad(e.to_string()))?;
     let uid = u.row.id.clone();
     let saved = s.clone();
@@ -430,9 +598,12 @@ pub async fn put_settings(
 }
 
 pub async fn get_roles(State(st): State<AppState>, u: User) -> AppResult<Json<Vec<Role>>> {
-    if !(u.can(builtin::MANAGE_ROLES) || u.can(builtin::MANAGE_USERS)) {
-        return Err(AppError::forbidden());
-    }
+    let perm = if u.can(builtin::MANAGE_ROLES) {
+        builtin::MANAGE_ROLES
+    } else {
+        builtin::MANAGE_USERS
+    };
+    u.require_admin(&st, perm).await?;
     Ok(Json(st.db.run(|c| db::roles(c)).await?))
 }
 
@@ -448,7 +619,7 @@ pub async fn put_role(
     Path(name): Path<String>,
     Json(req): Json<RoleUpdate>,
 ) -> AppResult<Json<Role>> {
-    u.require(builtin::MANAGE_ROLES)?;
+    u.require_admin(&st, builtin::MANAGE_ROLES).await?;
     if !valid_role_name(&name) {
         return Err(AppError::bad("role names are 2 to 32 of a-z, 0-9, _"));
     }
@@ -490,7 +661,7 @@ pub async fn delete_role(
     u: User,
     Path(name): Path<String>,
 ) -> AppResult<StatusCode> {
-    u.require(builtin::MANAGE_ROLES)?;
+    u.require_admin(&st, builtin::MANAGE_ROLES).await?;
     let uid = u.row.id.clone();
     let res = st
         .db
@@ -531,13 +702,16 @@ fn summary(c: &rusqlite::Connection, u: UserRow) -> Result<UserSummary, db::DbEr
         private_files_quota: u.private_files_quota,
         private_notes_quota: u.private_notes_quota,
         bonus_bytes: u.bonus_bytes,
+        two_factor: u.totp_enabled,
         created: u.created,
     })
 }
 
 pub async fn get_users(State(st): State<AppState>, u: User) -> AppResult<Json<Vec<UserSummary>>> {
-    if !(u.can(builtin::MANAGE_USERS) || u.can(builtin::MODERATE_USERS)) {
-        return Err(AppError::forbidden());
+    if u.can(builtin::MANAGE_USERS) {
+        u.require_admin(&st, builtin::MANAGE_USERS).await?;
+    } else {
+        u.require(builtin::MODERATE_USERS)?;
     }
     let v = st
         .db
@@ -551,7 +725,7 @@ pub async fn create_user(
     u: User,
     Json(req): Json<CreateUser>,
 ) -> AppResult<(StatusCode, Json<UserSummary>)> {
-    u.require(builtin::MANAGE_USERS)?;
+    u.require_admin(&st, builtin::MANAGE_USERS).await?;
     if !valid_username(&req.username) {
         return Err(AppError::bad("usernames are 3 to 32 of a-z, 0-9, _ - ."));
     }
@@ -586,6 +760,7 @@ pub async fn create_user(
                 suspended: false,
                 trusted: false,
                 created: db::now(),
+                totp_enabled: false,
             };
             if !db::insert_user(&tx, &row)? {
                 return Ok(Err(AppError::new(
@@ -609,7 +784,8 @@ pub async fn update_user(
     Json(req): Json<UpdateUser>,
 ) -> AppResult<Json<UserSummary>> {
     let admin = u.can(builtin::MANAGE_USERS);
-    let touches_admin_fields = req.role.is_some()
+    let touches_admin_fields = req.reset_two_factor
+        || req.role.is_some()
         || req.password.is_some()
         || req.private_files_quota.is_some()
         || req.private_notes_quota.is_some()
@@ -619,6 +795,9 @@ pub async fn update_user(
     }
     if !admin && !u.can(builtin::MODERATE_USERS) {
         return Err(AppError::forbidden());
+    }
+    if admin {
+        u.require_admin(&st, builtin::MANAGE_USERS).await?;
     }
     let new_hash = match &req.password {
         Some(p) if !valid_password(p) => {
@@ -678,6 +857,11 @@ pub async fn update_user(
                 row.bonus_bytes = b;
             }
             db::update_user(&tx, &row)?;
+            if req.reset_two_factor {
+                db::set_totp(&tx, &row.id, None, false)?;
+                row.totp_enabled = false;
+                sign_out = true;
+            }
             // Never leave the server without an active user who can manage
             // users and roles.
             if db::active_users_with(&tx, builtin::MANAGE_USERS)? == 0
@@ -711,7 +895,7 @@ pub async fn get_audit(
     u: User,
     Query(q): Query<AuditQuery>,
 ) -> AppResult<Json<Vec<AuditEntry>>> {
-    u.require(builtin::AUDIT)?;
+    u.require_admin(&st, builtin::AUDIT).await?;
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
     Ok(Json(
         st.db

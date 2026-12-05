@@ -33,7 +33,11 @@ fn chunks(data: &[u8]) -> impl futures::Stream<Item = Result<Bytes, String>> + U
 
 fn benches(c: &mut Criterion) {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    // Spool files go to RAM where possible, so the numbers measure this
+    // code rather than the CI machine's shared disk, which varied by more
+    // than 10% between back-to-back runs.
+    let shm = std::path::Path::new("/dev/shm");
+    let dir = if shm.is_dir() { tempfile::tempdir_in(shm) } else { tempfile::tempdir() }.unwrap();
     let cfg = StorageConfig::Local {
         path: dir.path().join("blobs"),
     };
@@ -45,7 +49,8 @@ fn benches(c: &mut Criterion) {
 
     let mut g = c.benchmark_group("blob");
     g.throughput(Throughput::Bytes(data.len() as u64));
-    g.sample_size(20);
+    g.sample_size(30);
+    g.measurement_time(std::time::Duration::from_secs(8));
     g.bench_function("hash_5mb", |b| b.iter(|| hash_bytes(&data)));
     g.bench_function("receive_identity_5mb", |b| {
         b.iter(|| {

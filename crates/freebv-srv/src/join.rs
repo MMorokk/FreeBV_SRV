@@ -240,6 +240,7 @@ pub async fn signup(
                     suspended: false,
                     trusted: false,
                     created: now,
+                    totp_enabled: false,
                 };
                 db::insert_user(&tx, &row)?;
                 db::audit(&tx, Some(&row.id), "user.signup", &row.username, &ip_s)?;
@@ -341,6 +342,7 @@ pub async fn review_join(
                         suspended: false,
                         trusted: false,
                         created: db::now(),
+                        totp_enabled: false,
                     },
                 )?;
                 JoinState::Approved

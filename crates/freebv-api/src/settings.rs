@@ -110,6 +110,9 @@ pub struct Settings {
     /// Accounts made from invites created by people without
     /// `moderation.review` wait for review before they can sign in.
     pub user_invites_need_approval: bool,
+    /// Admin work (settings, roles, users, audit log) needs two-factor
+    /// sign-in, checked again every 12 hours.
+    pub admin_two_factor: bool,
 }
 
 /// A question shown to people asking to join.
@@ -172,6 +175,7 @@ impl Default for Settings {
             join_questions: Vec::new(),
             invites_per_month: 3,
             user_invites_need_approval: true,
+            admin_two_factor: true,
         }
     }
 }

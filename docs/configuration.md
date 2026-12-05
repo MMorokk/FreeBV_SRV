@@ -27,6 +27,7 @@ data_dir = "data"            # database, files, certificate (FREEBV_DATA_DIR, --
 | `freebv-srv` or `freebv-srv serve` | Runs the server |
 | `freebv-srv setup-token` | Prints a new one-time setup token while there are no users |
 | `freebv-srv fingerprint` | Prints the certificate fingerprint |
+| `freebv-srv reset-two-factor <user>` | Turns off two-factor sign-in for someone locked out |
 | `freebv-srv --help` | Everything else |
 
 ## Admin settings
@@ -50,6 +51,7 @@ Defaults for a new server:
 | Join questions | none |
 | Invites per person per 30 days (without unlimited invites) | 3 |
 | Accounts from members' invites wait for review | yes |
+| Admin work needs two-factor sign-in | yes |
 
 ## Join modes
 
