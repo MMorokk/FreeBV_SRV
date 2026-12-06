@@ -236,10 +236,12 @@ pub async fn create(
                 return Ok(false);
             }
             db::put_device(c, &saved.device, saved.visibility, Some(&uid))?;
+            db::queue_device(c, &saved.device)?;
             db::audit(c, Some(&uid), "device.create", &id, &detail)?;
             Ok(true)
         })
         .await?;
+    st.index_wake.notify_one();
     if !created {
         return Err(AppError::new(
             ErrorCode::Conflict,
@@ -286,9 +288,11 @@ pub async fn update(
     st.db
         .run(move |c| {
             db::put_device(c, &saved.device, saved.visibility, owner.as_deref())?;
+            db::queue_device(c, &saved.device)?;
             db::audit(c, Some(&uid), "device.update", &id, &detail)
         })
         .await?;
+    st.index_wake.notify_one();
     let row = DeviceRow {
         device: req.device,
         visibility: req.visibility,
@@ -317,8 +321,87 @@ pub async fn delete(
     st.db
         .run(move |c| {
             db::delete_device(c, &id)?;
+            db::queue_device_id(c, &id)?;
             db::audit(c, Some(&uid), "device.delete", &id, &name)
         })
         .await?;
+    st.index_wake.notify_one();
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /api/v1/search`.
+pub async fn search(
+    State(st): State<AppState>,
+    MaybeUser(u): MaybeUser,
+    Query(q): Query<freebv_api::search::SearchQuery>,
+) -> AppResult<Json<freebv_api::search::SearchResults>> {
+    use freebv_api::search::{SearchHit, SearchResults, TextMatch, MAX_HITS};
+    let u = reader(&st, u).await?;
+    if q.q.chars().count() > 200 {
+        return Err(AppError::bad("search: at most 200 characters"));
+    }
+    let limit = q.limit.unwrap_or(20).clamp(1, MAX_HITS) as usize;
+    let viewer = u.as_ref().map(|u| u.id().to_owned());
+    let search = st.search.clone();
+    let text = q.q.clone();
+    let v2 = viewer.clone();
+    let found = tokio::task::spawn_blocking(move || search.search(&text, v2.as_deref(), limit))
+        .await
+        .map_err(|_| AppError::internal())?
+        .map_err(|e| {
+            tracing::error!("{e}");
+            AppError::internal()
+        })?;
+    let words = crate::search::words(&q.q);
+    let (hits, pending) = st
+        .db
+        .run(move |c| {
+            let mut hits = Vec::new();
+            for (score, id) in found {
+                // The index may lag behind: check again.
+                let Some(row) = db::device(c, &id)? else {
+                    continue;
+                };
+                let visible = row.visibility == Visibility::Public
+                    || (viewer.is_some() && row.owner_id == viewer);
+                if !visible {
+                    continue;
+                }
+                let mut hit = SearchHit {
+                    device: DeviceSummary::of(&row.device, row.visibility, &row.owner_name),
+                    score,
+                    parts: Vec::new(),
+                    values: Vec::new(),
+                    nets: Vec::new(),
+                    text: Vec::new(),
+                };
+                for f in &row.device.files {
+                    let Some(s) = db::extract_summary(c, &f.blob)? else {
+                        continue;
+                    };
+                    let room = |v: &Vec<String>| 8usize.saturating_sub(v.len());
+                    hit.parts
+                        .extend(crate::search::matching(&s.parts, &words, room(&hit.parts)));
+                    hit.values.extend(crate::search::matching(
+                        &s.values,
+                        &words,
+                        room(&hit.values),
+                    ));
+                    hit.nets
+                        .extend(crate::search::matching(&s.nets, &words, room(&hit.nets)));
+                    if hit.text.len() < 3 {
+                        if let Some(sn) = crate::search::snippet(&s.text, &words) {
+                            hit.text.push(TextMatch {
+                                file: f.name.clone(),
+                                snippet: sn,
+                            });
+                        }
+                    }
+                }
+                hits.push(hit);
+            }
+            Ok((hits, db::pending_extract_count(c)?))
+        })
+        .await?;
+    Ok(Json(SearchResults { hits, pending }))
 }

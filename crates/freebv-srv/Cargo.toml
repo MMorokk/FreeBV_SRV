@@ -10,6 +10,9 @@ authors.workspace = true
 
 [dependencies]
 freebv-api.workspace = true
+freebv-formats.workspace = true
+pdf-extract = "0.12"
+tantivy = { version = "0.27", default-features = false, features = ["mmap"] }
 argon2 = "0.5"
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "query", "tokio", "tower-log"] }
 base64 = "0.22"
@@ -42,9 +45,15 @@ serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"
 thiserror.workspace = true
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "net", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "net", "signal", "sync", "time", "process"] }
 tracing = "0.1"
 zstd = "0.13"
+
+[target.'cfg(unix)'.dependencies]
+rlimit = "0.12"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"
 
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }

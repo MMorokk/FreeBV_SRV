@@ -10,6 +10,8 @@ pub enum JobError {
     Db(#[from] DbError),
     #[error(transparent)]
     Storage(#[from] StorageError),
+    #[error(transparent)]
+    Search(#[from] crate::search::SearchError),
 }
 
 /// Tries zstd on up to `batch` blobs that haven't been tried yet. Returns how
@@ -38,4 +40,141 @@ pub async fn compress_pending(db: &Db, storage: &Storage, batch: usize) -> Resul
         }
     }
     Ok(todo.len())
+}
+
+/// Reads up to `batch` waiting files with the sandboxed parser (when one is
+/// set up), then rewrites the search entries of up to `batch` queued
+/// devices. Returns how much it did.
+pub async fn index_pending(st: &crate::app::AppState, batch: usize) -> Result<usize, JobError> {
+    use crate::extract;
+    use futures::TryStreamExt;
+    let mut done = 0;
+    let exe = st.extractor();
+    if let Some(exe) = exe {
+        let todo = st.db.run(move |c| db::pending_extracts(c, batch)).await?;
+        for (hash, kind, ext) in todo {
+            let row = st.db.run(move |c| db::blob(c, &hash)).await?;
+            let res: Result<extract::Summary, String> = match row {
+                None => Err("file is gone".into()),
+                Some(r) if r.size > extract::MAX_INPUT => Err("file too large to read".into()),
+                Some(r) => {
+                    let stream = st.storage.get(&hash, r.encoding).await?;
+                    let stored: Vec<u8> = stream
+                        .try_fold(
+                            Vec::with_capacity(r.stored_size as usize),
+                            |mut v, b| async move {
+                                v.extend_from_slice(&b);
+                                Ok(v)
+                            },
+                        )
+                        .await?;
+                    let data = match r.encoding {
+                        Encoding::Identity => Ok(stored),
+                        Encoding::Zstd => unpack(&stored, r.size),
+                    };
+                    match data {
+                        Ok(d) => extract::run(&exe, kind, &ext, d)
+                            .await
+                            .map_err(|e| e.to_string()),
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+            if let Err(e) = &res {
+                tracing::info!("could not read {hash} as {}: {e}", kind.as_str());
+            }
+            st.db
+                .run(move |c| db::set_extract(c, &hash, res.as_ref().map_err(String::as_str)))
+                .await?;
+            done += 1;
+        }
+    }
+    // Take the batch off the queue before reading the devices: a change
+    // made while we index queues the device again, so it is never lost.
+    let rows = st
+        .db
+        .run(move |c| {
+            let ids = db::index_queue(c, batch)?;
+            let mut rows = Vec::with_capacity(ids.len());
+            for id in ids {
+                db::unqueue_index(c, &id)?;
+                let row = db::device(c, &id)?;
+                let mut files = Vec::new();
+                if let Some(r) = &row {
+                    for f in &r.device.files {
+                        if let Some(s) = db::extract_summary(c, &f.blob)? {
+                            files.push((f.kind, s));
+                        }
+                    }
+                }
+                rows.push((id, row, files));
+            }
+            Ok(rows)
+        })
+        .await?;
+    if rows.is_empty() {
+        return Ok(done);
+    }
+    let ids: Vec<String> = rows.iter().map(|(id, _, _)| id.clone()).collect();
+    let search = st.search.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        for (id, row, files) in &rows {
+            match row {
+                Some(r) => search.put(&r.device, r.visibility, r.owner_id.as_deref(), files)?,
+                None => search.remove(id)?,
+            }
+        }
+        search.commit()
+    })
+    .await
+    .map_err(|e| DbError::Corrupt(e.to_string()));
+    if !matches!(res, Ok(Ok(()))) {
+        st.search.rollback();
+        let again = ids.clone();
+        st.db
+            .run(move |c| {
+                for id in &again {
+                    db::queue_device_id(c, id)?;
+                }
+                Ok(())
+            })
+            .await?;
+    }
+    res??;
+    done += ids.len();
+    Ok(done)
+}
+
+fn unpack(stored: &[u8], size: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut d = zstd::stream::read::Decoder::new(stored).map_err(|e| e.to_string())?;
+    d.window_log_max(27).map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(size as usize);
+    d.take(size + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| e.to_string())?;
+    if out.len() as u64 != size {
+        return Err("stored file has the wrong size".into());
+    }
+    Ok(out)
+}
+
+/// Runs [`index_pending`] until nothing is left, then waits to be woken.
+pub async fn indexer(st: crate::app::AppState) {
+    loop {
+        match index_pending(&st, 8).await {
+            Ok(0) => {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(300),
+                    st.index_wake.notified(),
+                )
+                .await;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::error!("indexer: {e}");
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        }
+    }
 }

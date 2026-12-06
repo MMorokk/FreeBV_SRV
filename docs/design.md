@@ -52,6 +52,42 @@ on a public server that allows anonymous reading.
 - The owner can change or delete a device. Moderators can change or delete
   public and unlisted ones, never private ones. Every change is in the audit
   log.
-- Search for now matches words in the name, brand, model, board number, tags
-  and file names. Search of parts, nets and PDF text comes with the search
-  index.
+- `GET /devices?q=` matches words in the name, brand, model, board number,
+  tags and file names. `GET /search?q=` also looks inside the files (below).
+
+## Search inside files
+
+When a device is added or changed, its boardviews and PDFs are queued to be
+read. A background job reads each file once (files are shared by hash, so a
+file used by ten devices is read once) and keeps what it found: part names,
+part values and packages, net names, and the text of PDFs (up to 2 MB of
+text per file). Then the device goes into a full-text index (Tantivy, in
+`<data_dir>/index`). The index can always be rebuilt from the database: delete
+the folder and restart, and every device is queued again.
+
+Search needs every word to match somewhere in the device: its name, board
+number and tags count most, then parts and nets, then PDF text. The index
+holds only public devices and each person's own, and every hit is checked
+against the database again before it is returned, so a stale index never
+shows a private device. `pending` in the reply says how many files are still
+waiting to be read, so a new upload can be told apart from "no match".
+
+### Files are read in a sandbox
+
+Boardview and PDF parsers handle files written by strangers, so they never
+run inside the server. The server starts a copy of its own program
+(`freebv-srv extract`), hands it the file on stdin and reads a short JSON
+summary from stdout. The child:
+
+- is killed after 60 seconds, gets at most 256 MB of input and may print at
+  most 16 MB;
+- starts with an empty environment, so no secrets in variables;
+- on Linux, macOS and other Unix: may use at most 60 s of CPU, may not write
+  files, open more than a few files, start processes or dump core; on Linux
+  and the BSDs also at most 1 GiB of memory;
+- on Linux 5.13 and newer: is locked by Landlock so it can open no file and,
+  from Linux 6.7, make no network connection.
+
+Windows has the time and size limits only. A file that fails to parse, or
+kills its reader, is marked failed and the device is still found by its name.
+`freebv-srv extract selftest` prints which limits hold on this machine.

@@ -1,4 +1,4 @@
-//! Blob path benchmarks. CI compares these against `main` and fails a PR
+//! Blob path and search benchmarks. CI compares these against `main` and fails a PR
 //! that makes any of them more than 10% slower.
 
 #![allow(clippy::unwrap_used)]
@@ -6,6 +6,9 @@
 use bytes::Bytes;
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use freebv_api::blob::Encoding;
+use freebv_api::device::{Device, FileKind, Visibility};
+use freebv_srv::extract::Summary;
+use freebv_srv::search::Search;
 use freebv_srv::storage::{hash_bytes, Storage, StorageConfig};
 use futures::stream;
 
@@ -66,5 +69,60 @@ fn benches(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(blob, benches);
+/// 300 devices of 2,000 parts and 800 nets each, plus a page of PDF text.
+fn search_index() -> Search {
+    let s = Search::in_memory().unwrap();
+    for d in 0..300 {
+        let dev = Device::new(&format!("Laptop model {d} board 820-{d:05}"));
+        let sum = Summary {
+            parts: (0..2000).map(|i| format!("U{d}{i}")).collect(),
+            values: (0..200)
+                .map(|i| format!("CD{}", 3000 + (d * 7 + i) % 997))
+                .collect(),
+            nets: (0..800)
+                .map(|i| format!("PP{}V_S{}_{d}", i % 13, i))
+                .collect(),
+            ..Summary::default()
+        };
+        let pdf = Summary {
+            text: format!(
+                "Power sequencing for board {d}. The CD{} charger feeds PPBUS. {}",
+                3000 + d,
+                "Lorem ipsum dolor sit amet. ".repeat(80)
+            ),
+            ..Summary::default()
+        };
+        let owner = format!("user{}", d % 10);
+        let vis = if d % 4 == 0 {
+            Visibility::Private
+        } else {
+            Visibility::Public
+        };
+        s.put(
+            &dev,
+            vis,
+            Some(&owner),
+            &[(FileKind::Boardview, sum), (FileKind::Schematic, pdf)],
+        )
+        .unwrap();
+    }
+    s.commit().unwrap();
+    s
+}
+
+fn search_benches(c: &mut Criterion) {
+    let s = search_index();
+    let mut g = c.benchmark_group("search");
+    g.bench_function("query_part_300_devices", |b| {
+        b.iter(|| s.search("U1501234", Some("user3"), 20).unwrap())
+    });
+    g.bench_function("query_two_words_300_devices", |b| {
+        b.iter(|| s.search("charger cd3100", None, 20).unwrap())
+    });
+    g.sample_size(10);
+    g.bench_function("index_300_devices", |b| b.iter(search_index));
+    g.finish();
+}
+
+criterion_group!(blob, benches, search_benches);
 criterion_main!(blob);
