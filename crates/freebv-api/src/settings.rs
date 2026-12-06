@@ -82,6 +82,9 @@ pub struct Settings {
     /// On public servers, whether people without an account may browse and
     /// download.
     pub anonymous_read: bool,
+    /// On public servers, whether people without an account may send
+    /// boards, files and notes for review (as a guest).
+    pub guest_submissions: bool,
     pub allowed_content: AllowedContent,
     /// Optional rules shown to people joining. Plain text.
     pub rules: String,
@@ -171,6 +174,7 @@ impl Default for Settings {
             description: String::new(),
             join_mode: JoinMode::Private,
             anonymous_read: false,
+            guest_submissions: false,
             allowed_content: AllowedContent::Everything,
             rules: String::new(),
             community_links: Vec::new(),

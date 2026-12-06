@@ -284,6 +284,18 @@ pub fn staged_used(c: &Connection, user: &str) -> Result<u64, DbError> {
     Ok(n as u64)
 }
 
+/// Bytes of staged files all guests hold together.
+pub fn staged_used_by_guests(c: &Connection) -> Result<u64, DbError> {
+    let n: i64 = c.query_row(
+        "SELECT COALESCE(SUM(b.size), 0) FROM blob_refs r JOIN blobs b ON b.hash = r.hash
+         JOIN users u ON u.id = r.user_id
+         WHERE r.staged = 1 AND u.role = ?1",
+        [freebv_api::perm::roles::GUEST],
+        |r| r.get(0),
+    )?;
+    Ok(n as u64)
+}
+
 /// Drops a user's staged references that no open submission of theirs
 /// still names.
 pub fn drop_unused_staged(c: &Connection, user: &str) -> Result<(), DbError> {

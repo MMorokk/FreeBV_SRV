@@ -276,13 +276,18 @@ pub async fn create(
     let Checked { mut req, bodies } = precheck(&u, req)?;
     let me = who(&u);
     let trusted = u.row.trusted;
+    let guest = u.row.role == freebv_api::perm::roles::GUEST;
     let sub_id = Id::new().to_string();
     let saved = st
         .db
         .run(move |c| {
             let tx = c.transaction()?;
             let settings = db::settings(&tx)?;
-            if sdb::open_count(&tx, &me.id)? >= settings.open_submissions_per_user {
+            let mut most = settings.open_submissions_per_user;
+            if guest {
+                most = most.min(crate::join::GUEST_OPEN_SUBMISSIONS);
+            }
+            if sdb::open_count(&tx, &me.id)? >= most {
                 return Ok(Err(Refuse::TooMany));
             }
             let (name, size, hashes) = match resolve(&tx, &me, &mut req, None)? {
@@ -752,8 +757,8 @@ pub async fn delete_device_record(
     }
 }
 
-/// Removes rejected submissions older than the server keeps them, and
-/// forgets idle addresses in the request limiter.
+/// Removes rejected submissions older than the server keeps them and idle
+/// guests, and forgets idle addresses in the request limiter.
 pub async fn housekeeping(st: &AppState) -> Result<usize, DbError> {
     if let Some(l) = st.request_limiter() {
         l.retain_recent();
@@ -761,7 +766,8 @@ pub async fn housekeeping(st: &AppState) -> Result<usize, DbError> {
     st.db
         .run(|c| {
             let days = i64::from(db::settings(c)?.rejected_keep_days);
-            sdb::purge_rejected(c, db::now() - days * 86_400)
+            let now = db::now();
+            Ok(sdb::purge_rejected(c, now - days * 86_400)? + crate::join::purge_guests(c, now)?)
         })
         .await
 }

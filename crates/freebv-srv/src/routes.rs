@@ -50,6 +50,7 @@ pub async fn info(State(st): State<AppState>) -> AppResult<Json<ServerInfo>> {
         api_version: freebv_api::API_VERSION,
         join_mode: s.join_mode,
         anonymous_read: s.anonymous_read,
+        guest_submissions: s.guest_submissions && s.join_mode.is_public(),
         allowed_content: s.allowed_content,
         rules: s.rules,
         community_links: s.community_links,
@@ -476,10 +477,14 @@ pub async fn put_blob(
     let declared = header_u64(&headers, blob::SIZE_HEADER)?;
     let uid = u.row.id.clone();
     let staged = q.staged;
+    let guest = u.row.role == freebv_api::perm::roles::GUEST;
     let (settings, used, known, blocked) = st
         .db
         .run(move |c| {
-            let used = if staged {
+            let used = if staged && guest {
+                // All guests share one `submission_space`.
+                crate::submissions_db::staged_used_by_guests(c)?
+            } else if staged {
                 crate::submissions_db::staged_used(c, &uid)?
             } else {
                 db::private_files_used(c, &uid)?
@@ -825,7 +830,14 @@ pub async fn get_users(State(st): State<AppState>, u: User) -> AppResult<Json<Ve
     }
     let v = st
         .db
-        .run(|c| db::users(c)?.into_iter().map(|u| summary(c, u)).collect())
+        .run(|c| {
+            db::users(c)?
+                .into_iter()
+                // Guests come and go with their submissions.
+                .filter(|u| u.role != freebv_api::perm::roles::GUEST)
+                .map(|u| summary(c, u))
+                .collect()
+        })
         .await?;
     Ok(Json(v))
 }

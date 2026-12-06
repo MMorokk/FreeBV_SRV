@@ -136,6 +136,9 @@ pub mod roles {
     pub const MODERATOR: &str = "moderator";
     pub const UPLOADER: &str = "uploader";
     pub const READER: &str = "reader";
+    /// People without an account who send something for review (see
+    /// `Settings::guest_submissions`). Never given to a real account.
+    pub const GUEST: &str = "guest";
 }
 
 /// A role and what it may do.
@@ -182,6 +185,7 @@ pub fn default_roles() -> Vec<Role> {
         role(roles::MODERATOR, &moderator),
         role(roles::UPLOADER, &uploader),
         role(roles::READER, &reader),
+        role(roles::GUEST, &[SUBMIT]),
     ]
 }
 

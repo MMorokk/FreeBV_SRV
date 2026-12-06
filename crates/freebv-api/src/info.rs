@@ -15,6 +15,10 @@ pub struct ServerInfo {
     pub api_version: u32,
     pub join_mode: JoinMode,
     pub anonymous_read: bool,
+    /// People without an account may send things for review
+    /// (`POST /auth/guest`).
+    #[serde(default)]
+    pub guest_submissions: bool,
     pub allowed_content: AllowedContent,
     pub rules: String,
     pub community_links: Vec<CommunityLink>,

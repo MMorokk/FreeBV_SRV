@@ -52,10 +52,24 @@ permission) skip the queue: their submissions are published at once.
 Moderators and a device's owner can remove a public note or reading from a
 device; every decision lands in the audit log.
 
+### Submissions from guests
+
+Turn on **guests may send boards for review** (Admin > Settings, public
+servers only) to take submissions from people without an account. In
+FreeBV they choose **Continue as a guest** on your server, which gives them
+a session that can only submit and check on what they sent.
+
+- All guests share one **space for files waiting for review**, and each
+  guest may have at most 3 submissions waiting.
+- Starting a guest session is rate-limited per address like signing in.
+- A guest can't sign in again later; guests don't appear under People.
+  Once nothing of theirs is waiting and the session is a week old, the
+  guest is removed (published devices stay, without a credited name).
+
 ## Blocking a file
 
 If you get a complaint about a file, a moderator can block it by its hash
-(Admin > Moderation in FreeBV). A blocked file can't be uploaded, submitted,
+(Admin > Blocked files in FreeBV). A blocked file can't be uploaded, submitted,
 added to a device or downloaded, and can be taken out of every device that
 lists it in the same step. Lifting the block allows it again. Both are in the
 audit log.

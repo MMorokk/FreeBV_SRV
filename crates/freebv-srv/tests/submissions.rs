@@ -504,3 +504,115 @@ async fn limits_licences_and_trusted_users() {
         .unwrap();
     assert_eq!(after, before + 1000);
 }
+
+async fn guest(t: &T) -> common::Reply {
+    t.call(Method::POST, "/auth/guest", None, Some(json!({})))
+        .await
+}
+
+#[tokio::test]
+async fn guests_submit_when_the_server_allows() {
+    let s = setup().await;
+    let t = &s.t;
+    // Off by default, and only on public servers.
+    assert_eq!(guest(t).await.status, StatusCode::FORBIDDEN);
+    set(t, &s.admin, json!({"guest_submissions": true})).await;
+    assert_eq!(
+        guest(t).await.status,
+        StatusCode::FORBIDDEN,
+        "private server"
+    );
+    assert!(!t.get("/info", None).await.json()["guest_submissions"]
+        .as_bool()
+        .unwrap());
+    set(t, &s.admin, json!({"join_mode": "public_open"})).await;
+    assert!(t.get("/info", None).await.json()["guest_submissions"]
+        .as_bool()
+        .unwrap());
+
+    let r = guest(t).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json());
+    let g = r.json()["token"].as_str().unwrap().to_owned();
+    let name = r.json()["user"]["username"].as_str().unwrap().to_owned();
+    assert!(name.starts_with("guest-"), "{name}");
+    assert_eq!(r.json()["user"]["permissions"], json!(["content.submit"]));
+
+    // A guest can only submit: no private files, no notes sync, no invites.
+    assert_eq!(
+        t.put_blob(Some(&g), b"private?", true).await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        t.call(Method::POST, "/invites", Some(&g), Some(json!({})))
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    for d in [BOARD, PDF] {
+        stage_ok(t, &g, d).await;
+    }
+    let sub = submit_ok(t, &g, &request(Vec::new())).await;
+    assert_eq!(sub.submitter, name);
+    // The guest sees their own submission; moderators review it as usual.
+    let mine: SubmissionList =
+        serde_json::from_slice(&t.get("/submissions?mine=true", Some(&g)).await.body).unwrap();
+    assert_eq!(mine.submissions.len(), 1);
+    let r = review(t, &s.moder, &sub.id.to_string(), "approve", "thanks").await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+
+    // Guests aren't people to manage, and can't sign in again.
+    let people = t.get("/admin/users", Some(&s.admin)).await.json();
+    assert!(!people
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|u| u["username"] == name.as_str()));
+    let r = t
+        .call(
+            Method::POST,
+            "/auth/login",
+            None,
+            Some(json!({"username": name, "password": "!guest"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+
+    // At most a few waiting at once.
+    let g2 = guest(t).await.json()["token"].as_str().unwrap().to_owned();
+    for d in [BOARD, PDF] {
+        stage_ok(t, &g2, d).await;
+    }
+    for i in 0..3 {
+        let mut req = request(Vec::new());
+        req.device.name = format!("Board {i}");
+        submit_ok(t, &g2, &req).await;
+    }
+    assert_eq!(
+        submit(t, &g2, &request(Vec::new())).await.status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // Idle guests with nothing waiting go away after a week.
+    t.state
+        .db
+        .run(|c| {
+            c.execute_batch(
+                "UPDATE users SET created = created - 700000 WHERE role = 'guest';
+                 UPDATE sessions SET last_used = last_used - 700000;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let n = freebv_srv::submissions::housekeeping(&t.state)
+        .await
+        .unwrap();
+    assert_eq!(
+        n, 1,
+        "the first guest goes, the second still has waiting ones"
+    );
+    assert_eq!(
+        t.get("/me", Some(&g)).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+}
