@@ -368,3 +368,69 @@ pub async fn review_join(
         })
         .await?
 }
+
+/// Guests started from one address are limited like sign-ins; guests may
+/// have at most this many submissions waiting at once.
+pub const GUEST_OPEN_SUBMISSIONS: u32 = 3;
+
+/// `POST /auth/guest`: a session for someone without an account who wants
+/// to send something for review. Needs `guest_submissions` on a public
+/// server. The guest account can only submit and can't sign in again; it
+/// is removed once nothing of its own is waiting and it hasn't been used
+/// for a week.
+pub async fn guest(
+    State(st): State<AppState>,
+    ClientIp(ip): ClientIp,
+) -> AppResult<(StatusCode, Json<freebv_api::auth::Session>)> {
+    check_rate(&st.login_by_ip, &ip)?;
+    let ip_s = ip.to_string();
+    let row = st
+        .db
+        .run(move |c| {
+            let s = db::settings(c)?;
+            if !(s.guest_submissions && s.join_mode.is_public()) {
+                return Ok(Err(AppError::new(
+                    ErrorCode::Forbidden,
+                    "this server takes submissions from members only",
+                )));
+            }
+            let tx = c.transaction()?;
+            let id = new_id();
+            let row = UserRow {
+                username: format!("guest-{}", id[..10].to_ascii_lowercase()),
+                id,
+                // Not a password hash: nobody can sign in as a guest.
+                password_hash: "!guest".into(),
+                role: freebv_api::perm::roles::GUEST.into(),
+                private_files_quota: Some(0),
+                private_notes_quota: Some(0),
+                bonus_bytes: 0,
+                suspended: false,
+                trusted: false,
+                created: db::now(),
+                totp_enabled: false,
+            };
+            if !db::insert_user(&tx, &row)? {
+                return Ok(Err(AppError::internal()));
+            }
+            db::audit(&tx, Some(&row.id), "user.guest", &row.username, &ip_s)?;
+            tx.commit()?;
+            Ok(Ok(row))
+        })
+        .await??;
+    let s = start_session(&st, row, "guest".into()).await?;
+    Ok((StatusCode::CREATED, Json(s)))
+}
+
+/// Removes guests with nothing waiting that haven't been used for a week.
+pub fn purge_guests(c: &rusqlite::Connection, now: i64) -> Result<usize, db::DbError> {
+    let week = now - 7 * 86_400;
+    Ok(c.execute(
+        "DELETE FROM users WHERE role = ?1 AND created < ?2
+           AND NOT EXISTS (SELECT 1 FROM submissions s WHERE s.submitter = users.id
+                           AND s.state IN ('pending', 'changes_requested'))
+           AND NOT EXISTS (SELECT 1 FROM sessions x WHERE x.user_id = users.id
+                           AND x.last_used >= ?2)",
+        rusqlite::params![freebv_api::perm::roles::GUEST, week],
+    )?)
+}

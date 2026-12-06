@@ -196,7 +196,7 @@ async fn housekeeping(state: AppState) {
     loop {
         match freebv_srv::submissions::housekeeping(&state).await {
             Ok(0) => {}
-            Ok(n) => tracing::info!("removed {n} old rejected submissions"),
+            Ok(n) => tracing::info!("removed {n} old rejected submissions and idle guests"),
             Err(e) => tracing::warn!("housekeeping: {e}"),
         }
         match freebv_srv::cleanup::run(&state.db, &state.storage).await {

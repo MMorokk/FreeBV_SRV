@@ -334,6 +334,7 @@ pub fn router(state: AppState) -> Router {
         .route("/me/two-factor/disable", post(routes::two_factor_disable))
         .route("/auth/two-factor", post(routes::two_factor_check))
         .route("/auth/signup", post(join::signup))
+        .route("/auth/guest", post(join::guest))
         .route("/join-requests/status", post(join::join_status))
         .route(
             "/invites",

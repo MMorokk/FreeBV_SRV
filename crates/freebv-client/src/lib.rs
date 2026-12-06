@@ -313,6 +313,15 @@ impl Client {
     /// Creates an account, with an invite or answers to the server's join
     /// questions. On [`SignupResult::Account`] this client is signed in; on
     /// [`SignupResult::Pending`] keep the check token for [`Self::join_status`].
+    /// Continues as a guest on a server with `guest_submissions`: the
+    /// session can only send things for review. Keep its token to check on
+    /// them later; a guest can't sign in again.
+    pub fn guest(&mut self) -> Result<Me> {
+        let s: Session = self.call(Method::POST, "/auth/guest", &serde_json::json!({}))?;
+        self.token = Some(s.token);
+        Ok(s.user)
+    }
+
     pub fn signup(&mut self, req: &SignupRequest) -> Result<SignupResult> {
         let r: SignupResult = self.call(Method::POST, "/auth/signup", req)?;
         if let SignupResult::Account(s) = &r {
