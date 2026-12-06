@@ -301,6 +301,22 @@ pub fn router(state: AppState) -> Router {
                 .delete(devices::delete),
         )
         .route(
+            "/devices/{id}/shares/{group}",
+            put(devices::share).delete(devices::unshare),
+        )
+        .route(
+            "/groups",
+            get(crate::groups::list).post(crate::groups::create),
+        )
+        .route(
+            "/groups/{id}",
+            patch(crate::groups::rename).delete(crate::groups::delete),
+        )
+        .route(
+            "/groups/{id}/members/{username}",
+            put(crate::groups::set_member).delete(crate::groups::remove_member),
+        )
+        .route(
             "/admin/settings",
             get(routes::get_settings).put(routes::put_settings),
         )

@@ -76,8 +76,12 @@ pub struct DeviceInfo {
     pub visibility: Visibility,
     /// Owner's username; empty if the account was deleted.
     pub owner: String,
-    /// Whether the caller may change or delete it.
+    /// Whether the caller may change it (and, unless it came through a
+    /// group share, delete it).
     pub can_edit: bool,
+    /// Groups it is shared with; only its owner sees them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shares: Vec<crate::group::DeviceShare>,
 }
 
 /// One line of a device list.

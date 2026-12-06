@@ -15,7 +15,7 @@ use crate::extract::Summary;
 
 /// Bump when the schema or what goes into it changes: the index is then
 /// rebuilt on start.
-pub const VERSION: &str = "1";
+pub const VERSION: &str = "2";
 
 #[derive(Debug, thiserror::Error)]
 pub enum SearchError {
@@ -31,6 +31,8 @@ struct Fields {
     id: Field,
     visibility: Field,
     owner: Field,
+    /// Groups the device is shared with.
+    groups: Field,
     meta: Field,
     parts: Field,
     nets: Field,
@@ -58,6 +60,7 @@ fn schema() -> (Schema, Fields) {
         id: b.add_text_field("id", STRING | STORED),
         visibility: b.add_text_field("visibility", STRING),
         owner: b.add_text_field("owner", STRING),
+        groups: b.add_text_field("groups", STRING),
         meta: b.add_text_field("meta", TEXT),
         parts: b.add_text_field("parts", TEXT),
         nets: b.add_text_field("nets", TEXT),
@@ -118,6 +121,7 @@ impl Search {
         d: &Device,
         visibility: Visibility,
         owner: Option<&str>,
+        groups: &[String],
         files: &[(FileKind, Summary)],
     ) -> Result<(), SearchError> {
         let id = d.id.to_string();
@@ -126,6 +130,9 @@ impl Search {
         doc.add_text(self.f.visibility, visibility.as_str());
         if let Some(o) = owner {
             doc.add_text(self.f.owner, o);
+        }
+        for g in groups {
+            doc.add_text(self.f.groups, g);
         }
         doc.add_text(self.f.meta, freebv_api::device::search_text(d));
         for (_, s) in files {
@@ -171,11 +178,13 @@ impl Search {
         }
     }
 
-    /// Device ids matching `q` that `viewer` may list, best first.
+    /// Device ids matching `q` that `viewer` (in `groups`) may list, best
+    /// first.
     pub fn search(
         &self,
         q: &str,
         viewer: Option<&str>,
+        groups: &[String],
         limit: usize,
     ) -> Result<Vec<(f32, String)>, SearchError> {
         let mut p = QueryParser::for_index(
@@ -196,6 +205,9 @@ impl Search {
         let mut who = vec![(Occur::Should, term(self.f.visibility, "public"))];
         if let Some(v) = viewer {
             who.push((Occur::Should, term(self.f.owner, v)));
+            for g in groups.iter().take(1000) {
+                who.push((Occur::Should, term(self.f.groups, g)));
+            }
         }
         let query = BooleanQuery::new(vec![
             (Occur::Must, user_q),
@@ -280,6 +292,7 @@ mod tests {
             &a,
             Visibility::Public,
             Some("u1"),
+            &[],
             &[(FileKind::Boardview, sum)],
         )
         .unwrap();
@@ -292,16 +305,17 @@ mod tests {
             &b,
             Visibility::Private,
             Some("u2"),
+            &["g1".to_owned()],
             &[(FileKind::Schematic, pdf)],
         )
         .unwrap();
         assert!(
-            s.search("cd3217", None, 10).unwrap().is_empty(),
+            s.search("cd3217", None, &[], 10).unwrap().is_empty(),
             "not committed yet"
         );
         s.commit().unwrap();
         let ids = |q: &str, v: Option<&str>| -> Vec<String> {
-            s.search(q, v, 10)
+            s.search(q, v, &[], 10)
                 .unwrap()
                 .into_iter()
                 .map(|x| x.1)
@@ -316,10 +330,21 @@ mod tests {
             "all words must match"
         );
         assert!(ids("secret", Some("u1")).is_empty());
+        // u1 in group g1 sees the device shared with it.
+        assert_eq!(
+            s.search("secret", Some("u1"), &["g1".to_owned()], 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(s
+            .search("secret", None, &["g1".to_owned()], 10)
+            .unwrap()
+            .is_empty());
         assert_eq!(ids("820-02020", None), [a.id.to_string()]);
         // Odd input never fails.
         for q in ["\"", "(", "a:b", "*", "AND", ""] {
-            s.search(q, None, 10).unwrap();
+            s.search(q, None, &[], 10).unwrap();
         }
         s.remove(&a.id.to_string()).unwrap();
         s.commit().unwrap();

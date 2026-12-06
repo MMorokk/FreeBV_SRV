@@ -10,6 +10,7 @@ pub mod db;
 pub mod devices;
 pub mod error;
 pub mod extract;
+pub mod groups;
 pub mod jobs;
 pub mod join;
 pub mod routes;

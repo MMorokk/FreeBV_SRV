@@ -6,6 +6,7 @@ use axum::Json;
 use freebv_api::device::{
     self, DeviceInfo, DeviceList, DeviceQuery, DeviceSummary, Id, SaveDevice, Visibility,
 };
+use freebv_api::group::DeviceShare;
 use freebv_api::perm::builtin;
 use freebv_api::settings::{AllowedContent, Settings};
 use freebv_api::ErrorCode;
@@ -44,21 +45,49 @@ fn is_owner(u: Option<&User>, row: &DeviceRow) -> bool {
 }
 
 fn can_see(u: Option<&User>, row: &DeviceRow) -> bool {
-    row.visibility != Visibility::Private || is_owner(u, row)
+    row.visibility != Visibility::Private || is_owner(u, row) || row.shared.is_some()
 }
 
+/// The owner, moderators (not for private devices) and members of a group
+/// it is shared with for editing.
 fn can_edit(u: &User, row: &DeviceRow) -> bool {
+    can_delete(u, row) || row.shared == Some(true)
+}
+
+/// Deleting and changing visibility stay with the owner and moderators.
+fn can_delete(u: &User, row: &DeviceRow) -> bool {
     is_owner(Some(u), row) || (u.can(builtin::MODERATE) && row.visibility != Visibility::Private)
 }
 
-fn info(u: Option<&User>, row: DeviceRow) -> DeviceInfo {
+fn info(u: Option<&User>, row: DeviceRow, shares: Vec<DeviceShare>) -> DeviceInfo {
     let can_edit = u.is_some_and(|u| can_edit(u, &row));
     DeviceInfo {
         device: row.device,
         visibility: row.visibility,
         owner: row.owner_name,
         can_edit,
+        shares,
     }
+}
+
+/// The groups a device is shared with, for its owner.
+async fn shares_for(
+    st: &AppState,
+    u: Option<&User>,
+    row: &DeviceRow,
+) -> AppResult<Vec<DeviceShare>> {
+    if !is_owner(u, row) {
+        return Ok(Vec::new());
+    }
+    let id = row.device.id.to_string();
+    let v = st.db.run(move |c| db::device_shares(c, &id)).await?;
+    Ok(v.into_iter()
+        .map(|(group, group_name, can_edit)| DeviceShare {
+            group,
+            group_name,
+            can_edit,
+        })
+        .collect())
 }
 
 /// Ids are ULIDs; anything else can't exist.
@@ -68,8 +97,12 @@ fn parse_id(s: &str) -> AppResult<String> {
         .map_err(|_| AppError::not_found())
 }
 
-async fn load(st: &AppState, id: String) -> AppResult<Option<DeviceRow>> {
-    Ok(st.db.run(move |c| db::device(c, &id)).await?)
+async fn load(st: &AppState, id: String, viewer: Option<&User>) -> AppResult<Option<DeviceRow>> {
+    let viewer = viewer.map(|u| u.id().to_owned());
+    Ok(st
+        .db
+        .run(move |c| db::device_for(c, &id, viewer.as_deref()))
+        .await?)
 }
 
 pub async fn list(
@@ -133,11 +166,12 @@ pub async fn get(
     Path(id): Path<String>,
 ) -> AppResult<Json<DeviceInfo>> {
     let u = reader(&st, u).await?;
-    let row = load(&st, parse_id(&id)?)
+    let row = load(&st, parse_id(&id)?, u.as_ref())
         .await?
         .filter(|r| can_see(u.as_ref(), r))
         .ok_or_else(AppError::not_found)?;
-    Ok(Json(info(u.as_ref(), row)))
+    let shares = shares_for(&st, u.as_ref(), &row).await?;
+    Ok(Json(info(u.as_ref(), row, shares)))
 }
 
 /// Checks a device about to be saved by `u` and fills in what the server
@@ -253,8 +287,9 @@ pub async fn create(
         visibility: req.visibility,
         owner_id: Some(u.id().to_owned()),
         owner_name: u.row.username.clone(),
+        shared: None,
     };
-    Ok((StatusCode::CREATED, Json(info(Some(&u), row))))
+    Ok((StatusCode::CREATED, Json(info(Some(&u), row, Vec::new()))))
 }
 
 pub async fn update(
@@ -268,12 +303,18 @@ pub async fn update(
         return Err(AppError::bad("the device id does not match the address"));
     }
     u.require(builtin::READ)?;
-    let old = load(&st, id.clone())
+    let old = load(&st, id.clone(), Some(&u))
         .await?
         .filter(|r| can_see(Some(&u), r))
         .ok_or_else(AppError::not_found)?;
     if !can_edit(&u, &old) {
         return Err(AppError::forbidden());
+    }
+    if req.visibility != old.visibility && !can_delete(&u, &old) {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "only the owner can change who sees this device",
+        ));
     }
     prepare(&st, &u, &mut req, Some(&old)).await?;
     let uid = u.id().to_owned();
@@ -298,8 +339,10 @@ pub async fn update(
         visibility: req.visibility,
         owner_id: old.owner_id,
         owner_name: old.owner_name,
+        shared: old.shared,
     };
-    Ok(Json(info(Some(&u), row)))
+    let shares = shares_for(&st, Some(&u), &row).await?;
+    Ok(Json(info(Some(&u), row, shares)))
 }
 
 pub async fn delete(
@@ -309,11 +352,11 @@ pub async fn delete(
 ) -> AppResult<StatusCode> {
     let id = parse_id(&id)?;
     u.require(builtin::READ)?;
-    let old = load(&st, id.clone())
+    let old = load(&st, id.clone(), Some(&u))
         .await?
         .filter(|r| can_see(Some(&u), r))
         .ok_or_else(AppError::not_found)?;
-    if !can_edit(&u, &old) {
+    if !can_delete(&u, &old) {
         return Err(AppError::forbidden());
     }
     let uid = u.id().to_owned();
@@ -342,16 +385,25 @@ pub async fn search(
     }
     let limit = q.limit.unwrap_or(20).clamp(1, MAX_HITS) as usize;
     let viewer = u.as_ref().map(|u| u.id().to_owned());
+    let v1 = viewer.clone();
+    let groups = st
+        .db
+        .run(move |c| match v1 {
+            Some(v) => db::group_ids_of(c, &v),
+            None => Ok(Vec::new()),
+        })
+        .await?;
     let search = st.search.clone();
     let text = q.q.clone();
     let v2 = viewer.clone();
-    let found = tokio::task::spawn_blocking(move || search.search(&text, v2.as_deref(), limit))
-        .await
-        .map_err(|_| AppError::internal())?
-        .map_err(|e| {
-            tracing::error!("{e}");
-            AppError::internal()
-        })?;
+    let found =
+        tokio::task::spawn_blocking(move || search.search(&text, v2.as_deref(), &groups, limit))
+            .await
+            .map_err(|_| AppError::internal())?
+            .map_err(|e| {
+                tracing::error!("{e}");
+                AppError::internal()
+            })?;
     let words = crate::search::words(&q.q);
     let (hits, pending) = st
         .db
@@ -359,11 +411,12 @@ pub async fn search(
             let mut hits = Vec::new();
             for (score, id) in found {
                 // The index may lag behind: check again.
-                let Some(row) = db::device(c, &id)? else {
+                let Some(row) = db::device_for(c, &id, viewer.as_deref())? else {
                     continue;
                 };
                 let visible = row.visibility == Visibility::Public
-                    || (viewer.is_some() && row.owner_id == viewer);
+                    || (viewer.is_some() && row.owner_id == viewer)
+                    || row.shared.is_some();
                 if !visible {
                     continue;
                 }
@@ -404,4 +457,90 @@ pub async fn search(
         })
         .await?;
     Ok(Json(SearchResults { hits, pending }))
+}
+
+/// `PUT /devices/{id}/shares/{group}`: the owner shares a device with a
+/// group they are in.
+pub async fn share(
+    State(st): State<AppState>,
+    u: User,
+    Path((id, group)): Path<(String, String)>,
+    Json(req): Json<freebv_api::group::ShareUpdate>,
+) -> AppResult<StatusCode> {
+    let id = parse_id(&id)?;
+    u.require(builtin::READ)?;
+    let row = load(&st, id.clone(), Some(&u))
+        .await?
+        .filter(|r| can_see(Some(&u), r))
+        .ok_or_else(AppError::not_found)?;
+    if !is_owner(Some(&u), &row) {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "only the owner can share this device",
+        ));
+    }
+    let uid = u.id().to_owned();
+    let ok = st
+        .db
+        .run(move |c| {
+            if db::membership(c, &group, &uid)?.is_none() {
+                return Ok(false);
+            }
+            db::set_share(c, &id, &group, req.can_edit)?;
+            db::queue_device_id(c, &id)?;
+            let what = if req.can_edit { "edit" } else { "view" };
+            db::audit(
+                c,
+                Some(&uid),
+                "device.share",
+                &id,
+                &format!("group {group}, {what}"),
+            )?;
+            Ok(true)
+        })
+        .await?;
+    if !ok {
+        // Same answer for "no such group" and "not yours".
+        return Err(AppError::not_found());
+    }
+    st.index_wake.notify_one();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `DELETE /devices/{id}/shares/{group}`.
+pub async fn unshare(
+    State(st): State<AppState>,
+    u: User,
+    Path((id, group)): Path<(String, String)>,
+) -> AppResult<StatusCode> {
+    let id = parse_id(&id)?;
+    u.require(builtin::READ)?;
+    let row = load(&st, id.clone(), Some(&u))
+        .await?
+        .filter(|r| can_see(Some(&u), r))
+        .ok_or_else(AppError::not_found)?;
+    if !is_owner(Some(&u), &row) {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "only the owner can change sharing",
+        ));
+    }
+    let uid = u.id().to_owned();
+    st.db
+        .run(move |c| {
+            if db::remove_share(c, &id, &group)? {
+                db::queue_device_id(c, &id)?;
+                db::audit(
+                    c,
+                    Some(&uid),
+                    "device.unshare",
+                    &id,
+                    &format!("group {group}"),
+                )?;
+            }
+            Ok(())
+        })
+        .await?;
+    st.index_wake.notify_one();
+    Ok(StatusCode::NO_CONTENT)
 }
