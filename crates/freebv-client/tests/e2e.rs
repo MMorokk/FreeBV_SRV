@@ -231,6 +231,55 @@ fn probe_pin_setup_upload_download() {
         "single-use invite is used up"
     );
 
+    // Submissions: the new reader stages a file and sends it in; the admin
+    // looks at the file and publishes it.
+    {
+        use freebv_api::device::{Device, DeviceFile, FileKind, Licence};
+        use freebv_api::submission::{Review, ReviewAction, SubmissionQuery, SubmitRequest};
+        let board = dir.path().join("sent.brd");
+        std::fs::write(&board, "a board sent for review").unwrap();
+        let staged = guest.upload_staged(&board).unwrap();
+        let mut d = Device::new("Sent in");
+        d.files.push(DeviceFile {
+            blob: staged.hash,
+            name: "sent.brd".into(),
+            size: 0,
+            kind: FileKind::Boardview,
+            licence: Licence::OwnWork,
+            label: String::new(),
+        });
+        let sub = guest
+            .submit(&SubmitRequest {
+                target: None,
+                device: d,
+                records: Vec::new(),
+                message: "hello".into(),
+            })
+            .unwrap();
+        let queue = c.submissions(&SubmissionQuery::default()).unwrap();
+        assert_eq!(queue.pending, Some(1));
+        let got = dir.path().join("reviewed.brd");
+        c.download_submitted(&staged.hash, &sub.id, &got, 1 << 20)
+            .unwrap();
+        assert_eq!(std::fs::read(&got).unwrap(), std::fs::read(&board).unwrap());
+        let done = c
+            .review_submission(
+                &sub.id,
+                &Review {
+                    action: ReviewAction::Approve,
+                    message: String::new(),
+                },
+            )
+            .unwrap();
+        let dev = done.published.unwrap();
+        assert_eq!(guest.device(&dev).unwrap().contributors.len(), 1);
+        assert!(guest.device_records(&dev).unwrap().records.is_empty());
+        assert_eq!(
+            guest.submission(&sub.id).unwrap().state,
+            freebv_api::submission::SubmissionState::Approved
+        );
+    }
+
     let mut stranger = Client::new(&s.addr, Trust::Pinned(s.fingerprint.clone())).unwrap();
     let SignupResult::Pending { check_token } = stranger
         .signup(&SignupRequest {

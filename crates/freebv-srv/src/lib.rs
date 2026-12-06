@@ -20,6 +20,8 @@ pub mod serve;
 pub mod setup;
 pub mod storage;
 pub mod storage_move;
+pub mod submissions;
+pub mod submissions_db;
 pub mod sync;
 pub mod tls;
 pub mod totp;

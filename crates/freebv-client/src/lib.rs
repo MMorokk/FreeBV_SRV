@@ -40,6 +40,9 @@ use freebv_api::perm::Role;
 use freebv_api::search::{SearchQuery, SearchResults};
 use freebv_api::settings::Settings;
 use freebv_api::storage::{StorageMove, StorageStatus, StorageTarget};
+use freebv_api::submission::{
+    DeviceRecords, Review, Submission, SubmissionList, SubmissionQuery, SubmitRequest,
+};
 use freebv_api::sync::{SyncPage, SyncPush, SyncPushed, SyncQuery};
 use freebv_api::{ApiError, BlobHash, ErrorCode};
 use reqwest::blocking::{RequestBuilder, Response};
@@ -421,12 +424,23 @@ impl Client {
     /// Uploads a file, compressed with zstd on the way when it is large
     /// enough. Skips the transfer if the server says it doesn't need it.
     pub fn upload_file(&self, path: &Path, private: bool) -> Result<BlobStored> {
+        self.upload_with(path, &format!("private={private}"))
+    }
+
+    /// Uploads a file for a submission: needs only the right to submit,
+    /// counts toward the server's `submission_space`, and is seen only by
+    /// you and the reviewers until it is published.
+    pub fn upload_staged(&self, path: &Path) -> Result<BlobStored> {
+        self.upload_with(path, "staged=true")
+    }
+
+    fn upload_with(&self, path: &Path, query: &str) -> Result<BlobStored> {
         let (hash, size) = hash_file(path)?;
         if self.missing(&[hash])?.is_empty() {
             return Ok(BlobStored { hash, size });
         }
         let mut req = self
-            .req(Method::PUT, &format!("/blobs/{hash}?private={private}"))
+            .req(Method::PUT, &format!("/blobs/{hash}?{query}"))
             .header(blob::SIZE_HEADER, size.to_string());
         // Kept alive until the request is sent.
         let mut _packed = None;
@@ -469,6 +483,30 @@ impl Client {
             Some(d) => format!("/blobs/{hash}?device={d}"),
             None => format!("/blobs/{hash}"),
         };
+        self.download_path(hash, &path, dest, max_size)
+    }
+
+    /// Like [`Client::download`], for a file of a submission (its sender
+    /// and reviewers only).
+    pub fn download_submitted(
+        &self,
+        hash: &BlobHash,
+        submission: &Id,
+        dest: &Path,
+        max_size: u64,
+    ) -> Result<u64> {
+        let path = format!("/blobs/{hash}?submission={submission}");
+        self.download_path(hash, &path, dest, max_size)
+    }
+
+    fn download_path(
+        &self,
+        hash: &BlobHash,
+        path: &str,
+        dest: &Path,
+        max_size: u64,
+    ) -> Result<u64> {
+        let path = path.to_owned();
         let res = check(self.send(self.req(Method::GET, &path))?)?;
         let header = |n: &str| {
             res.headers()
@@ -624,6 +662,42 @@ impl Client {
     pub fn unshare_device(&self, device: &Id, group: &str) -> Result<()> {
         check(self.send(self.req(Method::DELETE, &format!("/devices/{device}/shares/{group}")))?)
             .map(drop)
+    }
+
+    // ---- submissions ----
+
+    /// Sends a device, files, notes or readings for review. Upload the
+    /// files first with [`Client::upload_staged`] (or any upload).
+    pub fn submit(&self, req: &SubmitRequest) -> Result<Submission> {
+        self.call(Method::POST, "/submissions", req)
+    }
+    /// Changes one of your submissions that is waiting or was sent back.
+    pub fn update_submission(&self, id: &Id, req: &SubmitRequest) -> Result<Submission> {
+        self.call(Method::PUT, &format!("/submissions/{id}"), req)
+    }
+    pub fn withdraw_submission(&self, id: &Id) -> Result<()> {
+        check(self.send(self.req(Method::DELETE, &format!("/submissions/{id}")))?).map(drop)
+    }
+    /// Your submissions, or everyone's for reviewers.
+    pub fn submissions(&self, q: &SubmissionQuery) -> Result<SubmissionList> {
+        parse(self.send(self.req(Method::GET, "/submissions").query(q))?)
+    }
+    pub fn submission(&self, id: &Id) -> Result<Submission> {
+        self.get(&format!("/submissions/{id}"))
+    }
+    pub fn review_submission(&self, id: &Id, r: &Review) -> Result<Submission> {
+        self.call(Method::POST, &format!("/submissions/{id}/review"), r)
+    }
+    /// A device's public notes, reading sets and readings.
+    pub fn device_records(&self, id: &Id) -> Result<DeviceRecords> {
+        self.get(&format!("/devices/{id}/records"))
+    }
+    pub fn delete_device_record(&self, device: &Id, record: &Id) -> Result<()> {
+        check(self.send(self.req(
+            Method::DELETE,
+            &format!("/devices/{device}/records/{record}"),
+        ))?)
+        .map(drop)
     }
 
     // ---- notes and readings sync ----

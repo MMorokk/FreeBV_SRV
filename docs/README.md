@@ -17,5 +17,6 @@ Then:
 | [HTTPS and certificates](https.md) | Self-signed, your own certificate, reverse proxies |
 | [Storage](storage.md) | Local disk or an S3-compatible bucket |
 | [Backups and upgrades](backups.md) | What to back up, how to upgrade |
+| [Running a public server](public-server.md) | Submissions, review, moderators, sharing rewards |
 | [Configuration reference](configuration.md) | The config file and admin settings |
 | [Design notes](design.md) | How files are stored and access is checked |
