@@ -1,0 +1,27 @@
+# Checks the entries in a pull request: each server must answer, be public
+# and match its fingerprint. Nothing is signed here.
+name: Check entries
+
+on:
+  pull_request:
+    paths: ["servers/**", "list.toml"]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/freebv-list
+          key: freebv-list-${{ vars.FREEBV_LIST_REV || 'main' }}
+      - name: Install freebv-list
+        run: |
+          test -x ~/.cargo/bin/freebv-list || cargo install --locked \
+            --git https://github.com/MMorokk/FreeBV_SRV \
+            ${{ vars.FREEBV_LIST_REV && format('--rev {0}', vars.FREEBV_LIST_REV) || '' }} \
+            freebv-list
+      - run: freebv-list check .

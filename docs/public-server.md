@@ -18,6 +18,8 @@ the defaults.
    (Discord, Matrix, a forum...). They show in the FreeBV server browser.
    Links must be `https://`; FreeBV shows the full address before opening it
    in the system browser.
+5. To show up in FreeBV's server browser, add the server to a
+   [server list](server-lists.md).
 
 Hosting vendor files can carry legal risk depending on your country; the
 licence filter and the tools below are there so you can decide.

@@ -11,6 +11,7 @@ authors.workspace = true
 [dependencies]
 freebv-api.workspace = true
 blake3 = "1"
+minisign-verify = "0.3"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "query", "http2", "rustls-no-provider"] }
 rustls = "0.23"
 rustls-platform-verifier = "0.7"

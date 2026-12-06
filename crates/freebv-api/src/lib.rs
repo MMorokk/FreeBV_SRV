@@ -20,6 +20,7 @@ pub mod join;
 pub mod moderation;
 pub mod perm;
 pub mod search;
+pub mod server_list;
 pub mod settings;
 pub mod storage;
 pub mod submission;
