@@ -15,9 +15,11 @@
 
 #![forbid(unsafe_code)]
 
+mod lan;
 mod lists;
 mod tls;
 
+pub use lan::{find_lan_servers, LanServer};
 pub use lists::{fetch_server_list, key_line, verify as verify_list, FetchedList};
 
 use std::fs::File;

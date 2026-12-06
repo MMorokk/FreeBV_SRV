@@ -14,6 +14,7 @@ pub mod extract;
 pub mod groups;
 pub mod jobs;
 pub mod join;
+pub mod lan;
 pub mod moderation;
 pub mod routes;
 pub mod sandbox;

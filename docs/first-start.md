@@ -14,7 +14,10 @@
    ```
 
 2. **In FreeBV choose Servers → Add** and type the address, for example
-   `192.168.1.20:8443` (port 8443 is assumed when you leave it out).
+   `192.168.1.20:8443` (port 8443 is assumed when you leave it out). On the
+   same network, the server also shows up under **On this network** in the
+   Add form: click it to fill in the address. (Docker: this needs
+   `--network host`; otherwise type the address.)
 
 3. **Compare the fingerprint** FreeBV shows with the one in the server log.
    If they match, accept it. FreeBV remembers it and will warn you if it ever

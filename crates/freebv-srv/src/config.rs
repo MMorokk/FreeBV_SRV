@@ -25,6 +25,14 @@ pub struct Config {
     /// Defaults to `<data_dir>/blobs` on local disk.
     #[serde(default)]
     pub storage: Option<StorageConfig>,
+    /// Announce the server on the local network so FreeBV lists it under
+    /// "On this network". Off for servers that only listen on localhost.
+    #[serde(default = "yes")]
+    pub lan_discovery: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -80,6 +88,7 @@ impl Default for Config {
             data_dir: default_data(),
             tls: TlsConfig::default(),
             storage: None,
+            lan_discovery: true,
         }
     }
 }
