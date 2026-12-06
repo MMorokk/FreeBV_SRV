@@ -140,6 +140,10 @@ pub struct Storage {
     /// Writes hold it shared; the switch holds it alone, so no write can
     /// land in the old place only.
     gate: Arc<tokio::sync::RwLock<()>>,
+    /// Storing or compressing a blob holds it shared; removing unused blobs
+    /// (see `cleanup`) holds it alone, so a blob is never removed while
+    /// someone stores it again.
+    removal: Arc<tokio::sync::RwLock<()>>,
     tmp: PathBuf,
 }
 
@@ -241,8 +245,21 @@ impl Storage {
             })),
             mirror_failed: Arc::new(AtomicBool::new(false)),
             gate: Arc::new(tokio::sync::RwLock::new(())),
+            removal: Arc::new(tokio::sync::RwLock::new(())),
             tmp,
         })
+    }
+
+    /// Hold while storing or compressing a blob: no blob is removed
+    /// meanwhile.
+    pub async fn keep(&self) -> tokio::sync::OwnedRwLockReadGuard<()> {
+        self.removal.clone().read_owned().await
+    }
+
+    /// Hold while removing unused blobs: waits for stores and compressions
+    /// in progress, and holds new ones back.
+    pub async fn removing(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.removal.clone().write_owned().await
     }
 
     /// The place reads come from.

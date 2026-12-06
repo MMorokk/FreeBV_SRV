@@ -27,6 +27,12 @@ pub async fn compress_pending(db: &Db, storage: &Storage, batch: usize) -> Resul
     }
     let todo = db.run(move |c| db::blobs_to_compress(c, batch)).await?;
     for b in &todo {
+        let _keep = storage.keep().await;
+        // Removed as unused since the list was read.
+        let h = b.hash;
+        if db.run(move |c| db::blob(c, &h)).await?.is_none() {
+            continue;
+        }
         if b.encoding != Encoding::Identity {
             let h = b.hash;
             db.run(move |c| db::set_compressed(c, &h, None)).await?;

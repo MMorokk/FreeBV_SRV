@@ -5,6 +5,7 @@
 
 pub mod app;
 pub mod auth;
+pub mod cleanup;
 pub mod config;
 pub mod db;
 pub mod devices;

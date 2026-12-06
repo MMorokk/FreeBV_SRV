@@ -64,3 +64,17 @@ The new place is saved in the database and from then on wins over
 For a bucket, that means its key is stored in `freebv-srv.db`, which you
 should back up and keep private like the config file. The key is never
 shown in the app or written to the log.
+
+## Files nothing uses
+
+Once an hour the server tidies up:
+
+- An upload that none of its sender's devices, synced notes or open
+  submissions uses for a day stops counting toward their private space.
+  So deleting a device, or taking a file out of it, frees that space.
+- A stored file that nothing names any more (no device, no submission, no
+  public note, no upload still counting) for an hour is deleted from
+  storage. Uploading it again stores it again.
+
+Nothing is deleted while files are being moved to another place. The log
+says how much each run removed.
