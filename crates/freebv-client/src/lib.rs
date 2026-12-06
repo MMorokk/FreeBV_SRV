@@ -36,6 +36,7 @@ use freebv_api::join::{
     CreateInvite, Invite, InviteCreated, JoinRequest, JoinState, JoinStatus, JoinStatusRequest,
     ReviewJoin, SignupRequest, SignupResult,
 };
+use freebv_api::moderation::{BlockRequest, Blocked, BlockedFile};
 use freebv_api::perm::Role;
 use freebv_api::search::{SearchQuery, SearchResults};
 use freebv_api::settings::Settings;
@@ -698,6 +699,20 @@ impl Client {
             &format!("/devices/{device}/records/{record}"),
         ))?)
         .map(drop)
+    }
+
+    // ---- moderation ----
+
+    pub fn blocked_files(&self) -> Result<Vec<BlockedFile>> {
+        self.get("/moderation/blocked")
+    }
+    /// Blocks a file by hash, optionally taking it out of every device.
+    pub fn block_file(&self, req: &BlockRequest) -> Result<Blocked> {
+        self.call(Method::POST, "/moderation/blocked", req)
+    }
+    pub fn unblock_file(&self, hash: &BlobHash) -> Result<()> {
+        check(self.send(self.req(Method::DELETE, &format!("/moderation/blocked/{hash}")))?)
+            .map(drop)
     }
 
     // ---- notes and readings sync ----

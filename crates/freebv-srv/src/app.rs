@@ -53,6 +53,9 @@ pub struct Inner {
     /// without one, files are not read and only device details are
     /// searchable.
     extractor: std::sync::Mutex<Option<std::path::PathBuf>>,
+    /// API requests per client address (`requests_per_minute`); `None`
+    /// when off.
+    request_limit: std::sync::RwLock<Option<Arc<DefaultKeyedRateLimiter<IpAddr>>>>,
 }
 
 impl std::ops::Deref for AppState {
@@ -97,7 +100,15 @@ impl AppState {
             }
         }
         let per_min = |n: u32| Quota::per_minute(NonZeroU32::new(n).unwrap_or(NonZeroU32::MIN));
-        Self(Arc::new(Inner {
+        let rpm = db
+            .conn()
+            .and_then(|c| crate::db::settings(&c))
+            .map(|s| s.requests_per_minute)
+            .unwrap_or_else(|e| {
+                tracing::error!("reading settings: {e}");
+                0
+            });
+        let st = Self(Arc::new(Inner {
             db,
             storage,
             passwords: PasswordPool::new(threads.clamp(1, 4)),
@@ -111,7 +122,28 @@ impl AppState {
             search: Arc::new(search),
             index_wake: tokio::sync::Notify::new(),
             extractor: std::sync::Mutex::new(None),
-        }))
+            request_limit: std::sync::RwLock::new(None),
+        }));
+        st.set_request_limit(rpm);
+        st
+    }
+
+    /// Sets how many API requests one address may make per minute; 0 turns
+    /// the limit off. Changing it forgets earlier counts.
+    pub fn set_request_limit(&self, per_minute: u32) {
+        let l =
+            NonZeroU32::new(per_minute).map(|n| Arc::new(RateLimiter::keyed(Quota::per_minute(n))));
+        *self
+            .request_limit
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = l;
+    }
+
+    pub fn request_limiter(&self) -> Option<Arc<DefaultKeyedRateLimiter<IpAddr>>> {
+        self.request_limit
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Sets the program run as the sandboxed parser.
@@ -269,6 +301,26 @@ pub fn check_rate<K: std::hash::Hash + Eq + Clone>(
         .map_err(|_| AppError::new(ErrorCode::RateLimited, "too many attempts; wait a minute"))
 }
 
+/// Refuses requests over `requests_per_minute` from one address. Requests
+/// with no socket address (in-process tests) are not counted.
+async fn limit_requests(
+    axum::extract::State(st): axum::extract::State<AppState>,
+    ClientIp(ip): ClientIp,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if !ip.is_unspecified() {
+        if let Some(l) = st.request_limiter() {
+            if l.check_key(&ip).is_err() {
+                return AppError::new(ErrorCode::RateLimited, "too many requests; slow down")
+                    .into_response();
+            }
+        }
+    }
+    next.run(req).await
+}
+
 /// Builds the API router.
 pub fn router(state: AppState) -> Router {
     let api = Router::new()
@@ -350,6 +402,14 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/admin/users/{id}", patch(routes::update_user))
         .route("/admin/audit", get(routes::get_audit))
+        .route(
+            "/moderation/blocked",
+            get(crate::moderation::list).post(crate::moderation::block),
+        )
+        .route(
+            "/moderation/blocked/{hash}",
+            delete(crate::moderation::unblock),
+        )
         .route("/admin/storage", get(storage_move::status))
         .route("/admin/storage/test", post(storage_move::test))
         .route("/admin/storage/move", post(storage_move::start))
@@ -367,5 +427,9 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .nest(freebv_api::API_PREFIX, api.merge(blobs))
         .fallback(|| async { AppError::not_found() })
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            limit_requests,
+        ))
         .with_state(state)
 }

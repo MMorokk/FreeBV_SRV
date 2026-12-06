@@ -288,7 +288,17 @@ CREATE TABLE device_credits (
     PRIMARY KEY (device_id, user_id)
 ) STRICT, WITHOUT ROWID;
 "#,
+    r#"
+-- Files moderators blocked by hash (see freebv_api::moderation).
+CREATE TABLE blocked_blobs (
+    hash       BLOB PRIMARY KEY,                -- 32 bytes; the blob may be gone
+    reason     TEXT NOT NULL,
+    blocked_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    at         INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+"#,
 ];
+
 /// SQL true when device `d` is shared with the user bound at `{u}`
 /// through a group they are in.
 fn shared_with(u: &str) -> String {
@@ -630,6 +640,49 @@ pub fn can_read_blob(c: &Connection, hash: &BlobHash, user: &str) -> Result<bool
     )
     .optional()?
     .is_some())
+}
+
+/// Whether moderators blocked a file.
+pub fn is_blocked(c: &Connection, hash: &BlobHash) -> Result<bool, DbError> {
+    Ok(c.query_row(
+        "SELECT 1 FROM blocked_blobs WHERE hash = ?1",
+        [hash.as_bytes().as_slice()],
+        |_| Ok(()),
+    )
+    .optional()?
+    .is_some())
+}
+
+/// The first blocked file among `hashes`, if any.
+pub fn first_blocked<'a>(
+    c: &Connection,
+    hashes: impl IntoIterator<Item = &'a BlobHash>,
+) -> Result<Option<BlobHash>, DbError> {
+    for h in hashes {
+        if is_blocked(c, h)? {
+            return Ok(Some(*h));
+        }
+    }
+    Ok(None)
+}
+
+/// Public devices and the people behind public content.
+pub fn public_stats(c: &Connection) -> Result<(u64, u64), DbError> {
+    let devices: i64 = c.query_row(
+        "SELECT COUNT(*) FROM devices WHERE visibility = 'public'",
+        [],
+        |r| r.get(0),
+    )?;
+    let people: i64 = c.query_row(
+        "SELECT COUNT(*) FROM (
+             SELECT owner FROM devices WHERE visibility = 'public' AND owner IS NOT NULL
+             UNION
+             SELECT k.user_id FROM device_credits k
+             JOIN devices d ON d.id = k.device_id WHERE d.visibility = 'public')",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok((devices as u64, people as u64))
 }
 
 /// Whether a blob is a file of some public device.

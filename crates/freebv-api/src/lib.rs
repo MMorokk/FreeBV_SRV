@@ -17,6 +17,7 @@ pub mod error;
 pub mod group;
 pub mod info;
 pub mod join;
+pub mod moderation;
 pub mod perm;
 pub mod search;
 pub mod settings;

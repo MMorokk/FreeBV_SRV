@@ -105,6 +105,9 @@ pub struct Settings {
     pub open_submissions_per_user: u32,
     /// Days a rejected submission is kept before it is removed.
     pub rejected_keep_days: u32,
+    /// API requests one address may make per minute (blob transfers
+    /// included). 0 turns the limit off.
+    pub requests_per_minute: u32,
     /// Role given to new accounts.
     pub default_role: String,
     /// Session lifetime without use, seconds.
@@ -180,6 +183,7 @@ impl Default for Settings {
             submission_space: 2 * GIB,
             open_submissions_per_user: 20,
             rejected_keep_days: 30,
+            requests_per_minute: 600,
             default_role: crate::perm::roles::READER.to_owned(),
             session_idle_secs: 30 * 24 * 3600,
             join_questions: Vec::new(),
@@ -237,6 +241,9 @@ impl Settings {
         ids.sort_unstable();
         if ids.windows(2).any(|w| w[0] == w[1]) {
             return bad("join_questions", "question ids must be different");
+        }
+        if self.requests_per_minute != 0 && self.requests_per_minute < 30 {
+            return bad("requests_per_minute", "0 (no limit) or at least 30");
         }
         if !(1..=3650).contains(&self.rejected_keep_days) {
             return bad("rejected_keep_days", "between 1 and 3650 days");

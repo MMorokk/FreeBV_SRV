@@ -20,3 +20,4 @@ Then:
 | [Running a public server](public-server.md) | Submissions, review, moderators, sharing rewards |
 | [Configuration reference](configuration.md) | The config file and admin settings |
 | [Design notes](design.md) | How files are stored and access is checked |
+| [Threat model](threat-model.md) | What is defended, how, and known gaps |

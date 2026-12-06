@@ -27,9 +27,21 @@ use crate::{setup, totp};
 // ---- public -------------------------------------------------------------
 
 pub async fn info(State(st): State<AppState>) -> AppResult<Json<ServerInfo>> {
-    let (s, needs_setup) = st
+    let (s, needs_setup, stats) = st
         .db
-        .run(|c| Ok((db::settings(c)?, db::user_count(c)? == 0)))
+        .run(|c| {
+            let s = db::settings(c)?;
+            let stats = if s.join_mode.is_public() {
+                let (public_devices, contributors) = db::public_stats(c)?;
+                Some(freebv_api::info::ServerStats {
+                    public_devices,
+                    contributors,
+                })
+            } else {
+                None
+            };
+            Ok((s, db::user_count(c)? == 0, stats))
+        })
         .await?;
     Ok(Json(ServerInfo {
         name: s.name,
@@ -47,8 +59,9 @@ pub async fn info(State(st): State<AppState>) -> AppResult<Json<ServerInfo>> {
         } else {
             Vec::new()
         },
-        features: vec!["s3".to_owned(), "zstd".to_owned()],
+        features: vec!["s3".to_owned(), "zstd".to_owned(), "submissions".to_owned()],
         plugins: Vec::new(),
+        stats,
     }))
 }
 
@@ -463,7 +476,7 @@ pub async fn put_blob(
     let declared = header_u64(&headers, blob::SIZE_HEADER)?;
     let uid = u.row.id.clone();
     let staged = q.staged;
-    let (settings, used, known) = st
+    let (settings, used, known, blocked) = st
         .db
         .run(move |c| {
             let used = if staged {
@@ -471,9 +484,20 @@ pub async fn put_blob(
             } else {
                 db::private_files_used(c, &uid)?
             };
-            Ok((db::settings(c)?, used, db::blob(c, &hash)?))
+            Ok((
+                db::settings(c)?,
+                used,
+                db::blob(c, &hash)?,
+                db::is_blocked(c, &hash)?,
+            ))
         })
         .await?;
+    if blocked {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "this file is blocked on this server",
+        ));
+    }
     // Staged files share the quota checks below, with their own limit.
     let limited = q.private || staged;
     let quota = if staged {
@@ -567,6 +591,7 @@ pub async fn get_blob(
     let hash = parse_hash(&hash)?;
     // Same answer for "missing" and "not yours", so ids can't be probed.
     let reviewer = u.as_ref().is_some_and(|u| u.can(builtin::REVIEW));
+    let moderator = u.as_ref().is_some_and(|u| u.can(builtin::MODERATE));
     let submitter = u.as_ref().map(|u| u.row.id.clone());
     let submission = q
         .submission
@@ -608,7 +633,7 @@ pub async fn get_blob(
                     }
                     _ => false,
                 };
-            if ok {
+            if ok && (moderator || !db::is_blocked(c, &hash)?) {
                 db::blob(c, &hash)
             } else {
                 Ok(None)
@@ -658,7 +683,9 @@ pub async fn put_settings(
     s.validate().map_err(|e| AppError::bad(e.to_string()))?;
     let uid = u.row.id.clone();
     let saved = s.clone();
-    st.db
+    let rpm = s.requests_per_minute;
+    let ok = st
+        .db
         .run(move |c| {
             if db::role(c, &s.default_role)?.is_none() {
                 return Ok(false);
@@ -669,8 +696,11 @@ pub async fn put_settings(
             tx.commit()?;
             Ok(true)
         })
-        .await?
-        .then_some(Json(saved))
+        .await?;
+    if ok {
+        st.set_request_limit(rpm);
+    }
+    ok.then_some(Json(saved))
         .ok_or_else(|| AppError::bad("default_role names a role that doesn't exist"))
 }
 

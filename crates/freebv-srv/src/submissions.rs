@@ -148,6 +148,15 @@ fn resolve(
     if let Err(m) = licence_ok(&settings, &req.device.files) {
         return Ok(Err(Refuse::Forbidden(m)));
     }
+    let mut photo_hashes = Vec::new();
+    for item in &req.records {
+        photo_hashes.extend(photos(item));
+    }
+    if let Some(h) = db::first_blocked(c, hashes.iter().chain(&photo_hashes))? {
+        return Ok(Err(Refuse::Forbidden(format!(
+            "file {h} is blocked on this server"
+        ))));
+    }
     for item in &req.records {
         if !boards.contains(&item.board) {
             return Ok(Err(Refuse::Bad(format!(
@@ -576,6 +585,19 @@ fn approve_in(
     if let Err(m) = licence_ok(&settings, &sub.req.device.files) {
         return Ok(Err(Refuse::Forbidden(m)));
     }
+    let named: Vec<BlobHash> = sub
+        .req
+        .device
+        .files
+        .iter()
+        .map(|f| f.blob)
+        .chain(sub.req.records.iter().flat_map(photos))
+        .collect();
+    if let Some(h) = db::first_blocked(c, &named)? {
+        return Ok(Err(Refuse::Forbidden(format!(
+            "file {h} was blocked after it was sent in; reject the submission"
+        ))));
+    }
     let now = freebv_api::freebv_proto::now_ms();
     let author = sub.submitter_id.as_deref();
     let (device, visibility, owner) = match &sub.target {
@@ -730,8 +752,12 @@ pub async fn delete_device_record(
     }
 }
 
-/// Removes rejected submissions older than the server keeps them.
+/// Removes rejected submissions older than the server keeps them, and
+/// forgets idle addresses in the request limiter.
 pub async fn housekeeping(st: &AppState) -> Result<usize, DbError> {
+    if let Some(l) = st.request_limiter() {
+        l.retain_recent();
+    }
     st.db
         .run(|c| {
             let days = i64::from(db::settings(c)?.rejected_keep_days);

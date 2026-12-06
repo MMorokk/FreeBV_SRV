@@ -124,6 +124,18 @@ fn cases() -> Vec<Case> {
         },
         Case {
             method: M::GET,
+            path: "/moderation/blocked",
+            body: None,
+            allowed: &["admin", "moderator"],
+        },
+        Case {
+            method: M::POST,
+            path: "/moderation/blocked",
+            body: Some(|| json!({"hash": freebv_api::BlobHash::of(b"matrix"), "reason": "matrix"})),
+            allowed: &["admin", "moderator"],
+        },
+        Case {
+            method: M::GET,
             path: "/admin/settings",
             body: None,
             allowed: &["admin"],

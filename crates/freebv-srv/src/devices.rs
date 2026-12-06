@@ -212,7 +212,7 @@ async fn prepare(
     let old_files: Vec<_> = old
         .map(|o| o.device.files.iter().map(|f| f.blob).collect())
         .unwrap_or_default();
-    let (settings, sizes) = st
+    let (settings, sizes, blocked) = st
         .db
         .run(move |c| {
             let mut sizes = Vec::with_capacity(hashes.len());
@@ -221,9 +221,15 @@ async fn prepare(
                 let row = if readable { db::blob(c, h)? } else { None };
                 sizes.push(row.map(|r| r.size));
             }
-            Ok((db::settings(c)?, sizes))
+            Ok((db::settings(c)?, sizes, db::first_blocked(c, &hashes)?))
         })
         .await?;
+    if let Some(h) = blocked {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            format!("file {h} is blocked on this server"),
+        ));
+    }
     if req.visibility == Visibility::Private && !settings.private_files_enabled {
         return Err(AppError::new(
             ErrorCode::Forbidden,

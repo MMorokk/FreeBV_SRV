@@ -32,6 +32,17 @@ pub struct ServerInfo {
     /// system lands; present now so older apps already accept the field.
     #[serde(default)]
     pub plugins: Vec<PluginRef>,
+    /// Counts shown in the server browser; only public servers give them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<ServerStats>,
+}
+
+/// What a public server holds, roughly.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerStats {
+    pub public_devices: u64,
+    /// People who own a public device or had a submission published.
+    pub contributors: u64,
 }
 
 /// A plugin a server names in its info. Installing one always goes through
