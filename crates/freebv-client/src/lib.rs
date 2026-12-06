@@ -39,6 +39,7 @@ use freebv_api::perm::Role;
 use freebv_api::search::{SearchQuery, SearchResults};
 use freebv_api::settings::Settings;
 use freebv_api::storage::{StorageMove, StorageStatus, StorageTarget};
+use freebv_api::sync::{SyncPage, SyncPush, SyncPushed, SyncQuery};
 use freebv_api::{ApiError, BlobHash, ErrorCode};
 use reqwest::blocking::{RequestBuilder, Response};
 use reqwest::Method;
@@ -566,6 +567,19 @@ impl Client {
     pub fn search(&self, q: &SearchQuery) -> Result<SearchResults> {
         parse(self.send(self.req(Method::GET, "/search").query(q))?)
     }
+    // ---- notes and readings sync ----
+
+    /// Sends records changed on this computer; the server keeps the newer
+    /// copy of each. Upload a note's photos first.
+    pub fn sync_push(&self, p: &SyncPush) -> Result<SyncPushed> {
+        self.call(Method::POST, "/sync", p)
+    }
+    /// Records changed on the server after `q.since`; repeat with the
+    /// reply's `cursor` while `more` is true.
+    pub fn sync_pull(&self, q: &SyncQuery) -> Result<SyncPage> {
+        parse(self.send(self.req(Method::GET, "/sync").query(q))?)
+    }
+
     /// Adds a device. Every file must be on the server already (see
     /// [`Client::missing`] and [`Client::upload_file`]).
     pub fn create_device(&self, d: &SaveDevice) -> Result<DeviceInfo> {

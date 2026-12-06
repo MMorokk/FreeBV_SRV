@@ -58,15 +58,17 @@ async fn me_for(st: &AppState, u: &User) -> AppResult<Me> {
     let id = u.row.id.clone();
     let quota_override = u.row.private_files_quota;
     let bonus = u.row.bonus_bytes;
-    let (used, default_quota) = st
+    let (used, notes_used, settings) = st
         .db
         .run(move |c| {
             Ok((
                 db::private_files_used(c, &id)?,
-                db::settings(c)?.private_files_quota,
+                db::records_used(c, &id)?,
+                db::settings(c)?,
             ))
         })
         .await?;
+    let default_quota = settings.private_files_quota;
     Ok(Me {
         id: u.row.id.clone(),
         username: u.row.username.clone(),
@@ -76,6 +78,11 @@ async fn me_for(st: &AppState, u: &User) -> AppResult<Me> {
         private_files_quota: quota_override
             .unwrap_or(default_quota)
             .saturating_add(bonus),
+        private_notes_used: notes_used,
+        private_notes_quota: u
+            .row
+            .private_notes_quota
+            .unwrap_or(settings.private_notes_quota),
         two_factor: u.row.totp_enabled,
     })
 }
