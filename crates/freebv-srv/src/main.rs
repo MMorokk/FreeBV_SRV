@@ -190,13 +190,24 @@ async fn serve(cfg: Config) -> Res {
     Ok(())
 }
 
-/// Hourly chores: removes rejected submissions the server no longer keeps.
+/// Hourly chores: removes rejected submissions the server no longer keeps,
+/// then files nothing uses anymore.
 async fn housekeeping(state: AppState) {
     loop {
         match freebv_srv::submissions::housekeeping(&state).await {
             Ok(0) => {}
             Ok(n) => tracing::info!("removed {n} old rejected submissions"),
             Err(e) => tracing::warn!("housekeeping: {e}"),
+        }
+        match freebv_srv::cleanup::run(&state.db, &state.storage).await {
+            Ok(c) if c.files > 0 || c.references > 0 => tracing::info!(
+                "cleanup: released {} unused uploads, deleted {} files ({} bytes)",
+                c.references,
+                c.files,
+                c.bytes
+            ),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("cleanup: {e}"),
         }
         tokio::time::sleep(Duration::from_secs(3600)).await;
     }

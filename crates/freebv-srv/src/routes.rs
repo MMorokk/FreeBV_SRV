@@ -541,7 +541,10 @@ pub async fn put_blob(
     if limited && used.saturating_add(size) > quota {
         return Err(AppError::new(ErrorCode::QuotaExceeded, full));
     }
-    let stored_already = known.is_some();
+    // Checked again under the lock: the cleanup may have removed an unused
+    // copy since the first look.
+    let _keep = st.storage.keep().await;
+    let stored_already = st.db.run(move |c| db::blob(c, &hash)).await?.is_some();
     if !stored_already {
         st.storage.put(verified).await?;
     }
