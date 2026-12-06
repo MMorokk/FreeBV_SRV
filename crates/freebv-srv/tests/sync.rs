@@ -320,3 +320,42 @@ async fn limits_and_switches() {
     let r = push(&t, &a, vec![item(SyncRecord::Note(note("x")))]).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn plugin_data_on_notes_is_kept_and_capped() {
+    use freebv_api::freebv_proto::MAX_EXT_BYTES;
+    let t = T::new();
+    let admin = t.setup_admin().await;
+    let (_, a) = t.user(&admin, "ana", "reader").await;
+
+    let mut n = note("probe log");
+    n.set_ext("probe", "last/volts", Some(json!({"v": 1.8, "at": [1, 2]})))
+        .unwrap();
+    push_ok(&t, &a, vec![item(SyncRecord::Note(n.clone()))]).await;
+    let (got, _) = pull_all(&t, &a, 0).await;
+    assert_eq!(got.len(), 1);
+    assert_eq!(
+        got[0].record,
+        SyncRecord::Note(n.clone()),
+        "ext kept as sent"
+    );
+
+    // Over the cap: refused, and the stored copy is untouched.
+    let mut big = n.clone();
+    big.ext
+        .insert("plugin:probe/big".into(), json!("x".repeat(MAX_EXT_BYTES)));
+    big.meta.touch();
+    let r = push(&t, &a, vec![item(SyncRecord::Note(big))]).await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "{:?}", r.json());
+
+    // Keys must be plugin:<id>/<key>.
+    for key in ["probe/x", "plugin:Bad/x", "plugin:probe", "plugin:probe/"] {
+        let mut bad = n.clone();
+        bad.ext.insert(key.into(), json!(1));
+        bad.meta.touch();
+        let r = push(&t, &a, vec![item(SyncRecord::Note(bad))]).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{key}");
+    }
+    let (got, _) = pull_all(&t, &a, 0).await;
+    assert_eq!(got[0].record, SyncRecord::Note(n));
+}
