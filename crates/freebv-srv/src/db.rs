@@ -229,8 +229,66 @@ CREATE TABLE device_shares (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX device_shares_group ON device_shares(group_id);
 "#,
+    r#"
+-- Submissions (see freebv_api::submission). Staged files are blob_refs
+-- with staged = 1: readable by their sender, counted toward
+-- submission_space, dropped once no open submission of theirs names them.
+ALTER TABLE blob_refs ADD COLUMN staged INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE submissions (
+    id             TEXT PRIMARY KEY,             -- ULID
+    submitter      TEXT REFERENCES users(id) ON DELETE CASCADE,
+    target         TEXT,                         -- device id, NULL: new device
+    state          TEXT NOT NULL CHECK (state IN
+                       ('pending', 'changes_requested', 'approved', 'rejected')),
+    json           TEXT NOT NULL,                -- freebv_api SubmitRequest
+    name           TEXT NOT NULL,
+    files          INTEGER NOT NULL,
+    records        INTEGER NOT NULL,
+    size           INTEGER NOT NULL,
+    review_message TEXT NOT NULL DEFAULT '',
+    reviewer       TEXT REFERENCES users(id) ON DELETE SET NULL,
+    published      TEXT,
+    created        INTEGER NOT NULL,
+    updated        INTEGER NOT NULL
+) STRICT;
+CREATE INDEX submissions_state ON submissions(state, updated, id);
+CREATE INDEX submissions_by ON submissions(submitter, updated, id);
+-- Every file and photo a submission names, for reviewers' downloads and
+-- to keep staged files alive.
+CREATE TABLE submission_files (
+    submission_id TEXT NOT NULL REFERENCES submissions(id) ON DELETE CASCADE,
+    hash          BLOB NOT NULL REFERENCES blobs(hash) ON DELETE CASCADE,
+    PRIMARY KEY (submission_id, hash)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX submission_files_hash ON submission_files(hash);
+-- Public notes, reading sets and readings of a device.
+CREATE TABLE device_records (
+    device_id  TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    id         TEXT NOT NULL,
+    board      BLOB NOT NULL,
+    kind       TEXT NOT NULL CHECK (kind IN ('note', 'set', 'reading')),
+    body       TEXT NOT NULL,
+    author     TEXT REFERENCES users(id) ON DELETE SET NULL,
+    updated_ms INTEGER NOT NULL,
+    PRIMARY KEY (device_id, id)
+) STRICT, WITHOUT ROWID;
+-- Photos of public notes: readable by whoever can see the device.
+CREATE TABLE device_record_photos (
+    device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    record_id TEXT NOT NULL,
+    hash      BLOB NOT NULL REFERENCES blobs(hash) ON DELETE CASCADE,
+    PRIMARY KEY (device_id, record_id, hash)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX device_record_photos_hash ON device_record_photos(hash);
+-- Whose submissions went into a device.
+CREATE TABLE device_credits (
+    device_id   TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    submissions INTEGER NOT NULL,
+    PRIMARY KEY (device_id, user_id)
+) STRICT, WITHOUT ROWID;
+"#,
 ];
-
 /// SQL true when device `d` is shared with the user bound at `{u}`
 /// through a group they are in.
 fn shared_with(u: &str) -> String {
@@ -542,7 +600,7 @@ pub fn add_blob_ref(
 ) -> Result<(), DbError> {
     c.execute(
         "INSERT INTO blob_refs (hash, user_id, private, created) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(hash, user_id) DO UPDATE SET private = excluded.private",
+         ON CONFLICT(hash, user_id) DO UPDATE SET private = excluded.private, staged = 0",
         params![hash.as_bytes().as_slice(), user, private as i64, now()],
     )?;
     Ok(())
@@ -563,6 +621,9 @@ pub fn can_read_blob(c: &Connection, hash: &BlobHash, user: &str) -> Result<bool
          JOIN device_shares s ON s.device_id = f.device_id
          JOIN group_members m ON m.group_id = s.group_id
          WHERE f.hash = ?1 AND m.user_id = ?2
+         UNION ALL
+         SELECT 1 FROM device_record_photos p JOIN devices d ON d.id = p.device_id
+         WHERE p.hash = ?1 AND (d.visibility = 'public' OR d.owner = ?2)
          LIMIT 1",
         params![hash.as_bytes().as_slice(), user],
         |_| Ok(()),
@@ -575,7 +636,11 @@ pub fn can_read_blob(c: &Connection, hash: &BlobHash, user: &str) -> Result<bool
 pub fn is_public_blob(c: &Connection, hash: &BlobHash) -> Result<bool, DbError> {
     Ok(c.query_row(
         "SELECT 1 FROM device_files f JOIN devices d ON d.id = f.device_id
-         WHERE f.hash = ?1 AND d.visibility = 'public' LIMIT 1",
+         WHERE f.hash = ?1 AND d.visibility = 'public'
+         UNION ALL
+         SELECT 1 FROM device_record_photos p JOIN devices d ON d.id = p.device_id
+         WHERE p.hash = ?1 AND d.visibility = 'public'
+         LIMIT 1",
         [hash.as_bytes().as_slice()],
         |_| Ok(()),
     )
@@ -592,8 +657,10 @@ pub fn blob_in_device(
     user: Option<&str>,
 ) -> Result<bool, DbError> {
     Ok(c.query_row(
-        "SELECT 1 FROM device_files f JOIN devices d ON d.id = f.device_id
-         WHERE f.hash = ?1 AND d.id = ?2
+        "SELECT 1 FROM devices d
+         WHERE d.id = ?2
+           AND (d.id IN (SELECT device_id FROM device_files WHERE hash = ?1)
+                OR d.id IN (SELECT device_id FROM device_record_photos WHERE hash = ?1))
            AND (d.visibility IN ('public', 'unlisted') OR d.owner = ?3
                 OR d.id IN (SELECT s.device_id FROM device_shares s
                             JOIN group_members m ON m.group_id = s.group_id
@@ -679,9 +746,21 @@ pub fn put_device(
     visibility: freebv_api::device::Visibility,
     owner: Option<&str>,
 ) -> Result<(), DbError> {
+    let tx = c.transaction()?;
+    put_device_in(&tx, d, visibility, owner)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// [`put_device`] inside a transaction the caller holds.
+pub fn put_device_in(
+    tx: &Connection,
+    d: &freebv_api::device::Device,
+    visibility: freebv_api::device::Visibility,
+    owner: Option<&str>,
+) -> Result<(), DbError> {
     let json = serde_json::to_string(d).map_err(|e| DbError::Corrupt(e.to_string()))?;
     let id = d.id.to_string();
-    let tx = c.transaction()?;
     tx.execute(
         "INSERT INTO devices (id, owner, visibility, search, json, updated_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -703,7 +782,6 @@ pub fn put_device(
             params![id, f.blob.as_bytes().as_slice()],
         )?;
     }
-    tx.commit()?;
     Ok(())
 }
 
@@ -1261,12 +1339,20 @@ pub fn set_session_mfa(c: &Connection, token_hash: &[u8; 32]) -> Result<(), DbEr
 /// Queues a device for the search index, and its boardviews and PDFs for
 /// reading.
 pub fn queue_device(c: &Connection, d: &freebv_api::device::Device) -> Result<(), DbError> {
-    use crate::extract::Kind;
     c.execute(
         "INSERT OR IGNORE INTO index_queue (device_id) VALUES (?1)",
         [d.id.to_string()],
     )?;
-    for f in &d.files {
+    queue_extracts(c, &d.files)
+}
+
+/// Queues boardviews and PDFs for the sandboxed parser.
+pub fn queue_extracts(
+    c: &Connection,
+    files: &[freebv_api::device::DeviceFile],
+) -> Result<(), DbError> {
+    use crate::extract::Kind;
+    for f in files {
         let kind = if f.kind == freebv_api::device::FileKind::Boardview {
             Kind::Boardview
         } else if f.kind.is_pdf() {

@@ -1,0 +1,51 @@
+# Running a public server
+
+A public server lets people outside your shop find it, join it and send in
+boardviews, schematics, notes and readings. Everything here is an admin
+setting in FreeBV (Servers > your server > Admin); the values below are only
+the defaults.
+
+## Opening up
+
+1. In **Settings**, pick a public join mode: invite only, with approval, or
+   open (see [join modes](configuration.md#join-modes)).
+2. Decide whether people without an account may browse and download
+   (**anonymous browsing**, off by default).
+3. Pick the **allowed content**: everything, or open licences only. With open
+   licences only, files marked proprietary or unknown are refused at upload
+   and at submission.
+4. Fill in the name, description, optional rules and community links
+   (Discord, Matrix, a forum...). They show in the FreeBV server browser.
+   Links must be `https://`; FreeBV shows the full address before opening it
+   in the system browser.
+
+Hosting vendor files can carry legal risk depending on your country; the
+licence filter and the tools below are there so you can decide.
+
+## Submissions and review
+
+Anyone signed in with the **submit** permission (every built-in role) can
+send in a new device, or files, notes and readings for an existing public
+device. Their files wait in a staging area nobody else can see:
+
+- staged files count toward **space for files waiting for review** (2 GB a
+  person by default), not toward their private space;
+- each person may have **20 submissions waiting** at once.
+
+The server reads every staged boardview and PDF in its sandbox right away,
+so reviewers see whether each file opened cleanly.
+
+Admins and moderators (the **review** permission) see the queue in FreeBV.
+For each submission they can:
+
+| Action | What happens |
+| --- | --- |
+| Approve | A new device is published as public, owned by and credited to the sender. Additions to an existing device add new files, fill empty fields and add tags; nothing is removed. Notes and readings become the device's public notes. The sender gets the **bonus space per approved submission**. |
+| Ask for changes | Sent back with your message; the sender changes it and it comes back to the queue. |
+| Reject | Turned down with your reason; removed after **keep rejected submissions for** (30 days). |
+
+People you mark as **trusted** (Admin > People, needs the *moderate users*
+permission) skip the queue: their submissions are published at once.
+
+Moderators and a device's owner can remove a public note or reading from a
+device; every decision lands in the audit log.

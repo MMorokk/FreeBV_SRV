@@ -82,6 +82,13 @@ pub struct DeviceInfo {
     /// Groups it is shared with; only its owner sees them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shares: Vec<crate::group::DeviceShare>,
+    /// People whose submissions were published into it, most first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contributors: Vec<crate::submission::Contributor>,
+    /// Public notes, reading sets and readings it has
+    /// (`GET /api/v1/devices/{id}/records`).
+    #[serde(default)]
+    pub public_records: u32,
 }
 
 /// One line of a device list.

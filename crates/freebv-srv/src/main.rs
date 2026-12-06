@@ -168,6 +168,7 @@ async fn serve(cfg: Config) -> Res {
         Err(e) => tracing::warn!("files won't be searchable: can't find this program ({e})"),
     }
     tokio::spawn(jobs::indexer(state.clone()));
+    tokio::spawn(housekeeping(state.clone()));
     let listener = tokio::net::TcpListener::bind(cfg.listen).await?;
     tracing::info!("listening on https://{}", cfg.listen);
     if !tls.fingerprint.is_empty() {
@@ -187,6 +188,18 @@ async fn serve(cfg: Config) -> Res {
     };
     freebv_srv::serve::serve(listener, tls.config, router(state), shutdown).await?;
     Ok(())
+}
+
+/// Hourly chores: removes rejected submissions the server no longer keeps.
+async fn housekeeping(state: AppState) {
+    loop {
+        match freebv_srv::submissions::housekeeping(&state).await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!("removed {n} old rejected submissions"),
+            Err(e) => tracing::warn!("housekeeping: {e}"),
+        }
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+    }
 }
 
 /// Compresses new blobs in the background, one batch at a time.

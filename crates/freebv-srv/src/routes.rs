@@ -378,7 +378,7 @@ pub async fn me(State(st): State<AppState>, u: User) -> AppResult<Json<Me>> {
 // ---- blobs --------------------------------------------------------------
 
 fn can_send_files(u: &User) -> bool {
-    u.can(builtin::UPLOAD) || u.can(builtin::PRIVATE_FILES)
+    u.can(builtin::UPLOAD) || u.can(builtin::PRIVATE_FILES) || u.can(builtin::SUBMIT)
 }
 
 pub async fn blobs_missing(
@@ -412,6 +412,10 @@ pub async fn blobs_missing(
 pub struct PutBlobQuery {
     #[serde(default)]
     private: bool,
+    /// For a submission: needs only `content.submit`, counts toward
+    /// `submission_space`, readable by the sender and its reviewers.
+    #[serde(default)]
+    staged: bool,
 }
 
 fn parse_hash(s: &str) -> AppResult<BlobHash> {
@@ -438,7 +442,12 @@ pub async fn put_blob(
     body: Body,
 ) -> AppResult<(StatusCode, Json<BlobStored>)> {
     let hash = parse_hash(&hash)?;
-    if q.private {
+    if q.staged && q.private {
+        return Err(AppError::bad("a file is either private or staged"));
+    }
+    if q.staged {
+        u.require(builtin::SUBMIT)?;
+    } else if q.private {
         u.require(builtin::PRIVATE_FILES)?;
     } else {
         u.require(builtin::UPLOAD)?;
@@ -453,21 +462,33 @@ pub async fn put_blob(
     };
     let declared = header_u64(&headers, blob::SIZE_HEADER)?;
     let uid = u.row.id.clone();
+    let staged = q.staged;
     let (settings, used, known) = st
         .db
         .run(move |c| {
-            Ok((
-                db::settings(c)?,
-                db::private_files_used(c, &uid)?,
-                db::blob(c, &hash)?,
-            ))
+            let used = if staged {
+                crate::submissions_db::staged_used(c, &uid)?
+            } else {
+                db::private_files_used(c, &uid)?
+            };
+            Ok((db::settings(c)?, used, db::blob(c, &hash)?))
         })
         .await?;
-    let quota = u
-        .row
-        .private_files_quota
-        .unwrap_or(settings.private_files_quota)
-        .saturating_add(u.row.bonus_bytes);
+    // Staged files share the quota checks below, with their own limit.
+    let limited = q.private || staged;
+    let quota = if staged {
+        settings.submission_space
+    } else {
+        u.row
+            .private_files_quota
+            .unwrap_or(settings.private_files_quota)
+            .saturating_add(u.row.bonus_bytes)
+    };
+    let full = if staged {
+        "not enough space left for files waiting for review"
+    } else {
+        "not enough private space left"
+    };
     if q.private && !settings.private_files_enabled {
         return Err(AppError::new(
             ErrorCode::Forbidden,
@@ -483,11 +504,8 @@ pub async fn put_blob(
                 format!("the limit is {max} bytes"),
             ));
         }
-        if q.private && used.saturating_add(n) > quota {
-            return Err(AppError::new(
-                ErrorCode::QuotaExceeded,
-                "not enough private space left",
-            ));
+        if limited && used.saturating_add(n) > quota {
+            return Err(AppError::new(ErrorCode::QuotaExceeded, full));
         }
     }
 
@@ -496,11 +514,8 @@ pub async fn put_blob(
     let stream = body.into_data_stream().map_err(|e| e.to_string());
     let verified = st.storage.receive(hash, enc, stream, max).await?;
     let size = verified.size;
-    if q.private && used.saturating_add(size) > quota {
-        return Err(AppError::new(
-            ErrorCode::QuotaExceeded,
-            "not enough private space left",
-        ));
+    if limited && used.saturating_add(size) > quota {
+        return Err(AppError::new(ErrorCode::QuotaExceeded, full));
     }
     let stored_already = known.is_some();
     if !stored_already {
@@ -513,7 +528,11 @@ pub async fn put_blob(
         .run(move |c| {
             let tx = c.transaction()?;
             let created = db::insert_blob(&tx, &hash, size)?;
-            db::add_blob_ref(&tx, &hash, &uid, private)?;
+            if staged {
+                crate::submissions_db::add_staged_ref(&tx, &hash, &uid)?;
+            } else {
+                db::add_blob_ref(&tx, &hash, &uid, private)?;
+            }
             tx.commit()?;
             Ok(created)
         })
@@ -534,6 +553,9 @@ pub struct GetBlobQuery {
     /// A device the file belongs to; grants access to files of unlisted
     /// devices.
     device: Option<String>,
+    /// A submission naming the file; grants access to its sender and to
+    /// reviewers.
+    submission: Option<String>,
 }
 
 pub async fn get_blob(
@@ -544,8 +566,16 @@ pub async fn get_blob(
 ) -> AppResult<Response> {
     let hash = parse_hash(&hash)?;
     // Same answer for "missing" and "not yours", so ids can't be probed.
+    let reviewer = u.as_ref().is_some_and(|u| u.can(builtin::REVIEW));
+    let submitter = u.as_ref().map(|u| u.row.id.clone());
+    let submission = q
+        .submission
+        .map(|d| d.parse::<freebv_api::device::Id>().map(|i| i.to_string()))
+        .transpose()
+        .map_err(|_| AppError::not_found())?;
     let uid = match u {
         Some(u) if u.can(builtin::READ) => Some(u.row.id.clone()),
+        Some(_) if submission.is_some() => None,
         Some(_) => return Err(AppError::not_found()),
         None => None,
     };
@@ -566,10 +596,17 @@ pub async fn get_blob(
                     db::is_public_blob(c, &hash)?
                 }
             };
-            let ok = ok
-                || match &device {
+            let ok =
+                ok || match &device {
                     Some(d) => db::blob_in_device(c, &hash, d, uid.as_deref())?,
                     None => false,
+                } || match (&submission, &submitter) {
+                    (Some(s), Some(me)) => {
+                        crate::submissions_db::get(c, s)?.is_some_and(|r| {
+                            reviewer || r.submitter_id.as_deref() == Some(me.as_str())
+                        }) && crate::submissions_db::names_blob(c, s, &hash)?
+                    }
+                    _ => false,
                 };
             if ok {
                 db::blob(c, &hash)

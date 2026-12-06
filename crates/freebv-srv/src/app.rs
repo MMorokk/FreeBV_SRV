@@ -301,6 +301,25 @@ pub fn router(state: AppState) -> Router {
                 .delete(devices::delete),
         )
         .route(
+            "/devices/{id}/records",
+            get(crate::submissions::device_records),
+        )
+        .route(
+            "/devices/{id}/records/{record}",
+            delete(crate::submissions::delete_device_record),
+        )
+        .route(
+            "/submissions",
+            get(crate::submissions::list).post(crate::submissions::create),
+        )
+        .route(
+            "/submissions/{id}",
+            get(crate::submissions::get)
+                .put(crate::submissions::update)
+                .delete(crate::submissions::withdraw),
+        )
+        .route("/submissions/{id}/review", post(crate::submissions::review))
+        .route(
             "/devices/{id}/shares/{group}",
             put(devices::share).delete(devices::unshare),
         )

@@ -21,6 +21,7 @@ pub mod perm;
 pub mod search;
 pub mod settings;
 pub mod storage;
+pub mod submission;
 pub mod sync;
 
 pub use error::{ApiError, ErrorCode};

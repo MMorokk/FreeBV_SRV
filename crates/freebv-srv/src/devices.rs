@@ -40,11 +40,11 @@ pub fn anonymous_ok(s: &Settings) -> bool {
     s.join_mode.is_public() && s.anonymous_read
 }
 
-fn is_owner(u: Option<&User>, row: &DeviceRow) -> bool {
+pub(crate) fn is_owner(u: Option<&User>, row: &DeviceRow) -> bool {
     matches!((u, &row.owner_id), (Some(u), Some(o)) if u.id() == o)
 }
 
-fn can_see(u: Option<&User>, row: &DeviceRow) -> bool {
+pub(crate) fn can_see(u: Option<&User>, row: &DeviceRow) -> bool {
     row.visibility != Visibility::Private || is_owner(u, row) || row.shared.is_some()
 }
 
@@ -55,7 +55,7 @@ fn can_edit(u: &User, row: &DeviceRow) -> bool {
 }
 
 /// Deleting and changing visibility stay with the owner and moderators.
-fn can_delete(u: &User, row: &DeviceRow) -> bool {
+pub(crate) fn can_delete(u: &User, row: &DeviceRow) -> bool {
     is_owner(Some(u), row) || (u.can(builtin::MODERATE) && row.visibility != Visibility::Private)
 }
 
@@ -67,6 +67,8 @@ fn info(u: Option<&User>, row: DeviceRow, shares: Vec<DeviceShare>) -> DeviceInf
         owner: row.owner_name,
         can_edit,
         shares,
+        contributors: Vec::new(),
+        public_records: 0,
     }
 }
 
@@ -91,13 +93,17 @@ async fn shares_for(
 }
 
 /// Ids are ULIDs; anything else can't exist.
-fn parse_id(s: &str) -> AppResult<String> {
+pub(crate) fn parse_id(s: &str) -> AppResult<String> {
     s.parse::<Id>()
         .map(|i| i.to_string())
         .map_err(|_| AppError::not_found())
 }
 
-async fn load(st: &AppState, id: String, viewer: Option<&User>) -> AppResult<Option<DeviceRow>> {
+pub(crate) async fn load(
+    st: &AppState,
+    id: String,
+    viewer: Option<&User>,
+) -> AppResult<Option<DeviceRow>> {
     let viewer = viewer.map(|u| u.id().to_owned());
     Ok(st
         .db
@@ -171,7 +177,20 @@ pub async fn get(
         .filter(|r| can_see(u.as_ref(), r))
         .ok_or_else(AppError::not_found)?;
     let shares = shares_for(&st, u.as_ref(), &row).await?;
-    Ok(Json(info(u.as_ref(), row, shares)))
+    let id = row.device.id.to_string();
+    let (contributors, public_records) = st
+        .db
+        .run(move |c| {
+            Ok((
+                crate::submissions_db::contributors(c, &id)?,
+                crate::submissions_db::record_count(c, &id)?,
+            ))
+        })
+        .await?;
+    let mut info = info(u.as_ref(), row, shares);
+    info.contributors = contributors;
+    info.public_records = public_records;
+    Ok(Json(info))
 }
 
 /// Checks a device about to be saved by `u` and fills in what the server

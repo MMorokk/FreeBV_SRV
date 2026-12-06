@@ -46,7 +46,7 @@ fn cases() -> Vec<Case> {
             method: M::POST,
             path: "/blobs/missing",
             body: Some(|| json!({"hashes": []})),
-            allowed: &["admin", "moderator", "uploader"],
+            allowed: &["admin", "moderator", "uploader", "reader"],
         },
         Case {
             method: M::GET,
@@ -95,6 +95,32 @@ fn cases() -> Vec<Case> {
             path: "/sync",
             body: Some(|| json!({"items": []})),
             allowed: &["admin", "moderator", "uploader", "reader"],
+        },
+        Case {
+            method: M::GET,
+            path: "/submissions",
+            body: None,
+            allowed: &["admin", "moderator", "uploader", "reader"],
+        },
+        Case {
+            method: M::POST,
+            path: "/submissions",
+            body: Some(|| {
+                serde_json::to_value(freebv_api::submission::SubmitRequest {
+                    target: None,
+                    device: freebv_api::device::Device::new("matrix"),
+                    records: Vec::new(),
+                    message: String::new(),
+                })
+                .unwrap()
+            }),
+            allowed: &["admin", "moderator", "uploader", "reader"],
+        },
+        Case {
+            method: M::POST,
+            path: "/submissions/01ARZ3NDEKTSV4RRFFQ69G5FAV/review",
+            body: Some(|| json!({"action": "approve"})),
+            allowed: &["admin", "moderator"],
         },
         Case {
             method: M::GET,
@@ -205,6 +231,24 @@ async fn every_endpoint_by_every_role() {
                     r.status
                 ));
             }
+        }
+    }
+    // Staged uploads (for submissions) need content.submit.
+    for (role, tok) in &tokens {
+        let data = format!("{role} staged");
+        let h = blake3::hash(data.as_bytes()).to_hex().to_string();
+        let mut b = axum::http::Request::builder()
+            .method(Method::PUT)
+            .uri(format!("/api/v1/blobs/{h}?staged=true"));
+        if let Some(t) = tok {
+            b = b.header("authorization", format!("Bearer {t}"));
+        }
+        let r = t
+            .send(b.body(axum::body::Body::from(data.into_bytes())).unwrap())
+            .await;
+        let allowed = ["admin", "moderator", "uploader", "reader"].contains(role);
+        if r.status.is_success() != allowed {
+            failures.push(format!("PUT staged blob as {role}: {}", r.status));
         }
     }
     assert!(

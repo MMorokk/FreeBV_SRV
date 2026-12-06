@@ -98,6 +98,13 @@ pub struct Settings {
     pub max_file_size: u64,
     /// Bonus private space granted per approved submission, bytes.
     pub submission_bonus: u64,
+    /// Space each person's staged files (sent for review, not yet decided)
+    /// may take, bytes.
+    pub submission_space: u64,
+    /// Most submissions one person may have waiting at once.
+    pub open_submissions_per_user: u32,
+    /// Days a rejected submission is kept before it is removed.
+    pub rejected_keep_days: u32,
     /// Role given to new accounts.
     pub default_role: String,
     /// Session lifetime without use, seconds.
@@ -170,6 +177,9 @@ impl Default for Settings {
             private_notes_quota: 50 * MIB,
             max_file_size: 2 * GIB,
             submission_bonus: 0,
+            submission_space: 2 * GIB,
+            open_submissions_per_user: 20,
+            rejected_keep_days: 30,
             default_role: crate::perm::roles::READER.to_owned(),
             session_idle_secs: 30 * 24 * 3600,
             join_questions: Vec::new(),
@@ -227,6 +237,9 @@ impl Settings {
         ids.sort_unstable();
         if ids.windows(2).any(|w| w[0] == w[1]) {
             return bad("join_questions", "question ids must be different");
+        }
+        if !(1..=3650).contains(&self.rejected_keep_days) {
+            return bad("rejected_keep_days", "between 1 and 3650 days");
         }
         if !(300..=365 * 24 * 3600).contains(&self.session_idle_secs) {
             return bad("session_idle_secs", "between 5 minutes and a year");

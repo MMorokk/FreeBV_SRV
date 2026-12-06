@@ -38,16 +38,16 @@ async fn allowed(st: &AppState, u: &User) -> AppResult<u64> {
     Ok(u.row.private_notes_quota.unwrap_or(s.private_notes_quota))
 }
 
-fn parse_row(kind: &str, body: &str) -> Result<SyncRecord, db::DbError> {
+pub(crate) fn parse_row(kind: &str, body: &str) -> Result<SyncRecord, db::DbError> {
     let v = serde_json::json!({ "kind": kind, "record": serde_json::from_str::<serde_json::Value>(body).map_err(|e| db::DbError::Corrupt(e.to_string()))? });
     serde_json::from_value(v).map_err(|e| db::DbError::Corrupt(e.to_string()))
 }
 
 /// A checked record ready to store.
 pub struct Incoming {
-    id: String,
-    item: SyncItem,
-    body: String,
+    pub(crate) id: String,
+    pub(crate) item: SyncItem,
+    pub(crate) body: String,
 }
 
 impl Incoming {
