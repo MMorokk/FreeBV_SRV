@@ -152,7 +152,8 @@ jobs:
       # main and this PR run twice, alternating (main, PR, main, PR), on the
       # same machine, and only the second pair is compared. A single
       # back-to-back pair let the runner's warm-up show up as a >10% change
-      # on the disk-bound upload benchmark.
+      # on the disk-bound upload benchmark. Benchmarks new in this PR are
+      # measured but not compared.
       - name: Benchmark main and this PR, alternating
         run: |
           base=${{ github.event.pull_request.base.sha }}
@@ -166,5 +167,6 @@ jobs:
           run --save-baseline warmup_main
           git checkout -q "$head";  run --save-baseline warmup_pr
           git checkout -q "$base";  run --save-baseline main
-          git checkout -q "$head";  run --baseline main
+          # Lenient: a benchmark this PR adds has no baseline on main yet.
+          git checkout -q "$head";  run --baseline-lenient main
           python3 scripts/bench-compare.py 0.10
