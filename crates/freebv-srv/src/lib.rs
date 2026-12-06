@@ -13,6 +13,7 @@ pub mod extract;
 pub mod groups;
 pub mod jobs;
 pub mod join;
+pub mod moderation;
 pub mod routes;
 pub mod sandbox;
 pub mod search;

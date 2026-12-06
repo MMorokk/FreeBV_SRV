@@ -49,3 +49,19 @@ permission) skip the queue: their submissions are published at once.
 
 Moderators and a device's owner can remove a public note or reading from a
 device; every decision lands in the audit log.
+
+## Blocking a file
+
+If you get a complaint about a file, a moderator can block it by its hash
+(Admin > Moderation in FreeBV). A blocked file can't be uploaded, submitted,
+added to a device or downloaded, and can be taken out of every device that
+lists it in the same step. Lifting the block allows it again. Both are in the
+audit log.
+
+## Abuse limits
+
+Besides the per-person limits above, each address may make
+**600 requests a minute** (Settings; 0 turns it off). If you run the server
+behind a reverse proxy, every request seems to come from the proxy, so set
+a limit in the proxy instead. See the [threat model](threat-model.md) for
+the rest.

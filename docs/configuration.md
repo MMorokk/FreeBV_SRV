@@ -53,6 +53,7 @@ Defaults for a new server:
 | Space for files waiting for review, per person | 2 GB |
 | Submissions waiting at once, per person | 20 |
 | Keep rejected submissions for | 30 days |
+| Requests per minute from one address (0: no limit) | 600 |
 | Role for new accounts | reader |
 | Sign out after unused for | 30 days |
 | Join questions | none |
