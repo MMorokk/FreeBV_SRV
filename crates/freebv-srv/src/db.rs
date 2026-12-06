@@ -168,6 +168,24 @@ CREATE TABLE device_files (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX device_files_hash ON device_files(hash);
 "#,
+    r#"
+-- What the sandboxed parser found in a file (see extract.rs).
+CREATE TABLE extracts (
+    hash     BLOB PRIMARY KEY REFERENCES blobs(hash) ON DELETE CASCADE,
+    kind     TEXT NOT NULL CHECK (kind IN ('boardview', 'pdf')),
+    ext      TEXT NOT NULL DEFAULT '',
+    state    TEXT NOT NULL CHECK (state IN ('pending', 'done', 'failed')),
+    summary  TEXT,                              -- JSON extract::Summary
+    error    TEXT,
+    updated  INTEGER NOT NULL
+) STRICT;
+CREATE INDEX extracts_pending ON extracts(state) WHERE state = 'pending';
+
+-- Devices whose search entry must be rewritten.
+CREATE TABLE index_queue (
+    device_id TEXT PRIMARY KEY
+) STRICT, WITHOUT ROWID;
+"#,
 ];
 
 /// The database.
@@ -1153,5 +1171,157 @@ pub fn set_session_mfa(c: &Connection, token_hash: &[u8; 32]) -> Result<(), DbEr
         "UPDATE sessions SET mfa_at = ?2 WHERE token_hash = ?1",
         params![token_hash.as_slice(), now()],
     )?;
+    Ok(())
+}
+
+// ---- extraction and search index -----------------------------------------
+
+/// Queues a device for the search index, and its boardviews and PDFs for
+/// reading.
+pub fn queue_device(c: &Connection, d: &freebv_api::device::Device) -> Result<(), DbError> {
+    use crate::extract::Kind;
+    c.execute(
+        "INSERT OR IGNORE INTO index_queue (device_id) VALUES (?1)",
+        [d.id.to_string()],
+    )?;
+    for f in &d.files {
+        let kind = if f.kind == freebv_api::device::FileKind::Boardview {
+            Kind::Boardview
+        } else if f.kind.is_pdf() {
+            Kind::Pdf
+        } else {
+            continue;
+        };
+        let ext = f
+            .name
+            .rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .filter(|e| e.len() <= 8 && e.bytes().all(|b| b.is_ascii_alphanumeric()))
+            .unwrap_or_default();
+        c.execute(
+            "INSERT OR IGNORE INTO extracts (hash, kind, ext, state, updated)
+             VALUES (?1, ?2, ?3, 'pending', ?4)",
+            params![f.blob.as_bytes().as_slice(), kind.as_str(), ext, now()],
+        )?;
+    }
+    Ok(())
+}
+
+/// Queues a removed device so its search entry goes too.
+pub fn queue_device_id(c: &Connection, id: &str) -> Result<(), DbError> {
+    c.execute(
+        "INSERT OR IGNORE INTO index_queue (device_id) VALUES (?1)",
+        [id],
+    )?;
+    Ok(())
+}
+
+/// Queues every device (after the index was rebuilt).
+pub fn queue_all_devices(c: &Connection) -> Result<(), DbError> {
+    c.execute(
+        "INSERT OR IGNORE INTO index_queue (device_id) SELECT id FROM devices",
+        [],
+    )?;
+    Ok(())
+}
+
+/// Files waiting to be read: (hash, kind, extension).
+pub fn pending_extracts(
+    c: &Connection,
+    n: usize,
+) -> Result<Vec<(BlobHash, crate::extract::Kind, String)>, DbError> {
+    let mut st = c.prepare(
+        "SELECT hash, kind, ext FROM extracts WHERE state = 'pending' ORDER BY updated LIMIT ?1",
+    )?;
+    let rows = st
+        .query_map([n as i64], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|(h, k, e)| {
+            let h: [u8; 32] = h
+                .try_into()
+                .map_err(|_| DbError::Corrupt("extract hash".into()))?;
+            let k = crate::extract::Kind::parse(&k)
+                .ok_or_else(|| DbError::Corrupt(format!("extract kind {k:?}")))?;
+            Ok((BlobHash::from_bytes(h), k, e))
+        })
+        .collect()
+}
+
+pub fn pending_extract_count(c: &Connection) -> Result<u32, DbError> {
+    let n: i64 = c.query_row(
+        "SELECT COUNT(*) FROM extracts WHERE state = 'pending'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(n as u32)
+}
+
+/// Records what reading a file gave, and queues the devices using it.
+pub fn set_extract(
+    c: &Connection,
+    hash: &BlobHash,
+    res: Result<&crate::extract::Summary, &str>,
+) -> Result<(), DbError> {
+    let h = hash.as_bytes().as_slice();
+    match res {
+        Ok(s) => {
+            let j = serde_json::to_string(s).map_err(|e| DbError::Corrupt(e.to_string()))?;
+            c.execute(
+                "UPDATE extracts SET state = 'done', summary = ?2, error = NULL, updated = ?3
+                 WHERE hash = ?1",
+                params![h, j, now()],
+            )?;
+        }
+        Err(e) => {
+            c.execute(
+                "UPDATE extracts SET state = 'failed', summary = NULL, error = ?2, updated = ?3
+                 WHERE hash = ?1",
+                params![h, e, now()],
+            )?;
+        }
+    }
+    c.execute(
+        "INSERT OR IGNORE INTO index_queue (device_id)
+         SELECT device_id FROM device_files WHERE hash = ?1",
+        [h],
+    )?;
+    Ok(())
+}
+
+/// The summary of a file that has been read.
+pub fn extract_summary(
+    c: &Connection,
+    hash: &BlobHash,
+) -> Result<Option<crate::extract::Summary>, DbError> {
+    let j: Option<Option<String>> = c
+        .query_row(
+            "SELECT summary FROM extracts WHERE hash = ?1 AND state = 'done'",
+            [hash.as_bytes().as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    j.flatten()
+        .map(|j| serde_json::from_str(&j).map_err(|e| DbError::Corrupt(e.to_string())))
+        .transpose()
+}
+
+/// Up to `n` devices waiting for the index.
+pub fn index_queue(c: &Connection, n: usize) -> Result<Vec<String>, DbError> {
+    let mut st = c.prepare("SELECT device_id FROM index_queue LIMIT ?1")?;
+    let v = st
+        .query_map([n as i64], |r| r.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    Ok(v)
+}
+
+pub fn unqueue_index(c: &Connection, id: &str) -> Result<(), DbError> {
+    c.execute("DELETE FROM index_queue WHERE device_id = ?1", [id])?;
     Ok(())
 }

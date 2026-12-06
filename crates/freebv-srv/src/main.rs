@@ -40,9 +40,25 @@ enum Cmd {
     /// Turn off two-factor sign-in for a user who lost their authenticator,
     /// for example the only admin. Signs them out everywhere.
     ResetTwoFactor { username: String },
+    /// Internal: the sandboxed parser the server starts for each file.
+    #[command(hide = true)]
+    Extract {
+        kind: String,
+        #[arg(default_value = "")]
+        ext: String,
+    },
 }
 
 fn main() -> std::process::ExitCode {
+    // The parser child: nothing else (no config, no logging) before it is
+    // locked down.
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("extract") {
+        let kind = args.next().unwrap_or_default();
+        let ext = args.next().unwrap_or_default();
+        let code = freebv_srv::extract::child_main(&kind, &ext);
+        return std::process::ExitCode::from(u8::try_from(code).unwrap_or(1));
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -95,6 +111,7 @@ fn run() -> Res {
             );
             Ok(())
         }
+        Cmd::Extract { .. } => Err("extract must be the first argument".into()),
         Cmd::Fingerprint => {
             let t = tls::load(&cfg.tls, &cfg.data_dir)?;
             if t.acme.is_some() {
@@ -146,6 +163,11 @@ async fn serve(cfg: Config) -> Res {
         chosen_in_app,
     );
     tokio::spawn(compressor(state.clone()));
+    match std::env::current_exe() {
+        Ok(exe) => state.set_extractor(Some(exe)),
+        Err(e) => tracing::warn!("files won't be searchable: can't find this program ({e})"),
+    }
+    tokio::spawn(jobs::indexer(state.clone()));
     let listener = tokio::net::TcpListener::bind(cfg.listen).await?;
     tracing::info!("listening on https://{}", cfg.listen);
     if !tls.fingerprint.is_empty() {

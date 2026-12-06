@@ -36,6 +36,7 @@ use freebv_api::join::{
     ReviewJoin, SignupRequest, SignupResult,
 };
 use freebv_api::perm::Role;
+use freebv_api::search::{SearchQuery, SearchResults};
 use freebv_api::settings::Settings;
 use freebv_api::storage::{StorageMove, StorageStatus, StorageTarget};
 use freebv_api::{ApiError, BlobHash, ErrorCode};
@@ -559,6 +560,11 @@ impl Client {
     }
     pub fn device(&self, id: &Id) -> Result<DeviceInfo> {
         self.get(&format!("/devices/{id}"))
+    }
+    /// Searches device names, parts, nets and schematic text, best match
+    /// first. `pending` in the reply counts files still being read.
+    pub fn search(&self, q: &SearchQuery) -> Result<SearchResults> {
+        parse(self.send(self.req(Method::GET, "/search").query(q))?)
     }
     /// Adds a device. Every file must be on the server already (see
     /// [`Client::missing`] and [`Client::upload_file`]).

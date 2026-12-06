@@ -45,6 +45,14 @@ pub struct Inner {
     /// The latest storage move since start.
     pub storage_move: std::sync::Mutex<Option<freebv_api::storage::StorageMove>>,
     pub move_cancel: std::sync::atomic::AtomicBool,
+    /// Device search.
+    pub search: Arc<crate::search::Search>,
+    /// Wakes the indexer after devices change.
+    pub index_wake: tokio::sync::Notify,
+    /// The program run as the sandboxed parser (`freebv-srv extract`);
+    /// without one, files are not read and only device details are
+    /// searchable.
+    extractor: std::sync::Mutex<Option<std::path::PathBuf>>,
 }
 
 impl std::ops::Deref for AppState {
@@ -75,6 +83,19 @@ impl AppState {
         let threads = std::thread::available_parallelism()
             .map(|n| n.get() / 2)
             .unwrap_or(1);
+        let search = match crate::search::Search::open(&data_dir.join("index")) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::error!("{e}; searching only works until the next start");
+                #[allow(clippy::expect_used)]
+                crate::search::Search::in_memory().expect("an index in memory")
+            }
+        };
+        if search.fresh {
+            if let Err(e) = db.conn().and_then(|c| crate::db::queue_all_devices(&c)) {
+                tracing::error!("queueing devices for the search index: {e}");
+            }
+        }
         let per_min = |n: u32| Quota::per_minute(NonZeroU32::new(n).unwrap_or(NonZeroU32::MIN));
         Self(Arc::new(Inner {
             db,
@@ -87,7 +108,22 @@ impl AppState {
             storage_cfg: std::sync::Mutex::new((storage_cfg, chosen_in_app)),
             storage_move: std::sync::Mutex::new(None),
             move_cancel: std::sync::atomic::AtomicBool::new(false),
+            search: Arc::new(search),
+            index_wake: tokio::sync::Notify::new(),
+            extractor: std::sync::Mutex::new(None),
         }))
+    }
+
+    /// Sets the program run as the sandboxed parser.
+    pub fn set_extractor(&self, exe: Option<std::path::PathBuf>) {
+        *self.extractor.lock().unwrap_or_else(|e| e.into_inner()) = exe;
+    }
+
+    pub fn extractor(&self) -> Option<std::path::PathBuf> {
+        self.extractor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
@@ -256,6 +292,7 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/join-requests/{id}", post(join::review_join))
         .route("/blobs/missing", post(routes::blobs_missing))
         .route("/devices", get(devices::list).post(devices::create))
+        .route("/search", get(devices::search))
         .route(
             "/devices/{id}",
             get(devices::get)
