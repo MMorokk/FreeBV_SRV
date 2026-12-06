@@ -7,6 +7,7 @@
 
 use axum::extract::{Query, State};
 use axum::Json;
+use freebv_api::freebv_proto::{ext_key, MAX_EXT_BYTES};
 use freebv_api::perm::builtin;
 use freebv_api::sync::{
     SyncItem, SyncPage, SyncPush, SyncPushed, SyncQuery, SyncRecord, MAX_ITEMS, MAX_RECORD_BYTES,
@@ -66,6 +67,9 @@ pub fn check(item: SyncItem) -> AppResult<Incoming> {
     {
         return Err(AppError::bad(format!("record {id}: time out of range")));
     }
+    if let SyncRecord::Note(n) = r {
+        check_ext(&id, &n.ext)?;
+    }
     let body = match r {
         SyncRecord::Note(x) => serde_json::to_string(x),
         SyncRecord::Set(x) => serde_json::to_string(x),
@@ -79,6 +83,36 @@ pub fn check(item: SyncItem) -> AppResult<Incoming> {
         ));
     }
     Ok(Incoming { id, item, body })
+}
+
+/// Plugin data on a note is kept exactly as sent, but only up to
+/// [`MAX_EXT_BYTES`] of JSON and only under `plugin:<id>/<key>` keys, the
+/// same rule the app applies.
+fn check_ext(
+    id: &str,
+    ext: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> AppResult<()> {
+    if ext.is_empty() {
+        return Ok(());
+    }
+    let size = serde_json::to_vec(ext).map_or(usize::MAX, |v| v.len());
+    if size > MAX_EXT_BYTES {
+        return Err(AppError::new(
+            ErrorCode::PayloadTooLarge,
+            format!("note {id}: plugin data is over {MAX_EXT_BYTES} bytes"),
+        ));
+    }
+    let key_ok = |k: &str| {
+        k.strip_prefix("plugin:")
+            .and_then(|rest| rest.split_once('/'))
+            .is_some_and(|(p, key)| ext_key(p, key).is_ok_and(|full| full == k))
+    };
+    if let Some(bad) = ext.keys().find(|k| !key_ok(k)) {
+        return Err(AppError::bad(format!(
+            "note {id}: plugin data key {bad:?} is not plugin:<id>/<key>"
+        )));
+    }
+    Ok(())
 }
 
 /// `POST /sync`: stores the records that are newer than the server's copy.

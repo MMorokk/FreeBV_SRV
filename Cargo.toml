@@ -15,9 +15,9 @@ freebv-api = { path = "crates/freebv-api", version = "0.1.0-alpha.1" }
 freebv-client = { path = "crates/freebv-client", version = "0.1.0-alpha.1" }
 # Shared data model (ids, blob hashes, notes, readings, .fbvpack), owned by
 # the FreeBV repository. Pinned to a commit; bump it deliberately.
-freebv-proto = { git = "https://github.com/MMorokk/FreeBV", rev = "6aa30144c8acc419df9a5ad0fcded4ab8ae0ce7e", version = "0.1.0-alpha.4" }
+freebv-proto = { git = "https://github.com/MMorokk/FreeBV", rev = "b55a84fb72576115d8d15139b73591b90edc7c78", version = "0.1.0-alpha.4" }
 # Boardview parsers, same commit. Only the sandboxed extractor uses them.
-freebv-formats = { git = "https://github.com/MMorokk/FreeBV", rev = "6aa30144c8acc419df9a5ad0fcded4ab8ae0ce7e", version = "0.1.0-alpha.4" }
+freebv-formats = { git = "https://github.com/MMorokk/FreeBV", rev = "b55a84fb72576115d8d15139b73591b90edc7c78", version = "0.1.0-alpha.4" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

@@ -1227,12 +1227,15 @@ dependencies = [
 [[package]]
 name = "freebv-core"
 version = "0.1.0-alpha.4"
-source = "git+https://github.com/MMorokk/FreeBV?rev=6aa30144c8acc419df9a5ad0fcded4ab8ae0ce7e#6aa30144c8acc419df9a5ad0fcded4ab8ae0ce7e"
+source = "git+https://github.com/MMorokk/FreeBV?rev=b55a84fb72576115d8d15139b73591b90edc7c78#b55a84fb72576115d8d15139b73591b90edc7c78"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "freebv-formats"
 version = "0.1.0-alpha.4"
-source = "git+https://github.com/MMorokk/FreeBV?rev=6aa30144c8acc419df9a5ad0fcded4ab8ae0ce7e#6aa30144c8acc419df9a5ad0fcded4ab8ae0ce7e"
+source = "git+https://github.com/MMorokk/FreeBV?rev=b55a84fb72576115d8d15139b73591b90edc7c78#b55a84fb72576115d8d15139b73591b90edc7c78"
 dependencies = [
  "des",
  "encoding_rs",
@@ -1245,7 +1248,7 @@ dependencies = [
 [[package]]
 name = "freebv-proto"
 version = "0.1.0-alpha.4"
-source = "git+https://github.com/MMorokk/FreeBV?rev=6aa30144c8acc419df9a5ad0fcded4ab8ae0ce7e#6aa30144c8acc419df9a5ad0fcded4ab8ae0ce7e"
+source = "git+https://github.com/MMorokk/FreeBV?rev=b55a84fb72576115d8d15139b73591b90edc7c78#b55a84fb72576115d8d15139b73591b90edc7c78"
 dependencies = [
  "blake3",
  "getrandom 0.2.17",
@@ -3721,7 +3724,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
