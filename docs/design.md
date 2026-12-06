@@ -82,8 +82,8 @@ summary from stdout. The child:
 - is killed after 60 seconds, gets at most 256 MB of input and may print at
   most 16 MB;
 - starts with an empty environment, so no secrets in variables;
-- on Linux, macOS and other Unix: may use at most 60 s of CPU, may not write
-  files, open more than a few files, start processes or dump core; on Linux
+- on Linux, macOS and other Unix: may use at most 60 s of CPU, may not write data
+  to files, open more than a few files, start processes or dump core; on Linux
   and the BSDs also at most 1 GiB of memory;
 - on Linux 5.13 and newer: is locked by Landlock so it can open no file and,
   from Linux 6.7, make no network connection.

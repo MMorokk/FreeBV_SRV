@@ -256,8 +256,9 @@ fn pdf(data: &[u8]) -> Result<Summary, String> {
 }
 
 /// `freebv-srv extract selftest`: locks down like a parser would, then
-/// tries what a malicious file would, and prints what worked. Used by the
-/// sandbox tests.
+/// tries what a malicious file would, and prints what worked as JSON, then
+/// `wrote` on a second line if it could write a file. Used by the sandbox
+/// tests.
 fn selftest() -> i32 {
     let applied = match crate::sandbox::enter() {
         Ok(a) => a,
@@ -270,7 +271,6 @@ fn selftest() -> i32 {
         .or_else(|_| std::fs::read("/etc/hosts"))
         .or_else(|_| std::fs::read("C:\\Windows\\win.ini"))
         .is_ok();
-    let write_file = std::fs::write(std::env::temp_dir().join("freebv-sandbox-test"), b"x").is_ok();
     let connect = std::net::TcpStream::connect_timeout(
         &std::net::SocketAddr::from(([127, 0, 0, 1], 9)),
         Duration::from_millis(300),
@@ -286,10 +286,20 @@ fn selftest() -> i32 {
             "filesystem": applied.filesystem,
             "network": applied.network,
             "read_file": read_file,
-            "write_file": write_file,
             "connect": connect,
             "spawn": spawn,
         })
     );
+    // Writing goes last: under the file size limit a write may kill this
+    // process (SIGXFSZ). The test checks that "wrote" never follows.
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let path = std::env::temp_dir().join(format!("freebv-sandbox-{}", std::process::id()));
+    let wrote =
+        std::fs::write(&path, b"x").is_ok() && std::fs::metadata(&path).is_ok_and(|m| m.len() > 0);
+    let _ = std::fs::remove_file(&path);
+    if wrote {
+        println!("wrote");
+    }
     0
 }

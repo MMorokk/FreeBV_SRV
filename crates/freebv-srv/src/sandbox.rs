@@ -2,8 +2,8 @@
 //! an untrusted file.
 //!
 //! - Every platform with Unix resource limits: at most 1 GiB of address
-//!   space, 60 s of CPU, no new files of any size, few open files, no child
-//!   processes.
+//!   space, 60 s of CPU, no file may grow past 0 bytes (a write kills the
+//!   child with SIGXFSZ), few open files, no child processes.
 //! - Linux: Landlock removes all filesystem access and, on kernels that
 //!   support it, all TCP. The child keeps only the stdin, stdout and stderr
 //!   it was started with. `no_new_privs` is set.
@@ -27,6 +27,7 @@ pub struct SandboxError(String);
 
 /// Locks the current process down. Irreversible.
 pub fn enter() -> Result<Applied, SandboxError> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut a = Applied::default();
     #[cfg(unix)]
     {

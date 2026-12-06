@@ -33,17 +33,19 @@ fn the_sandbox_holds() {
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
-    eprintln!("sandbox: {r}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut lines = stdout.lines();
+    let first = lines.next().unwrap_or_default();
+    let r: Value = serde_json::from_str(first)
+        .unwrap_or_else(|e| panic!("{e}: {stdout} / {}", String::from_utf8_lossy(&out.stderr)));
+    eprintln!("sandbox: {r} ({})", out.status);
+    let wrote = lines.any(|l| l == "wrote");
     if cfg!(unix) {
         assert_eq!(r["limits"], true);
-        assert_eq!(r["write_file"], false, "no new files");
+        assert!(!wrote, "no file writes");
         assert_eq!(r["spawn"], false, "no child processes");
+    } else {
+        assert!(out.status.success());
     }
     if r["filesystem"] == true {
         assert_eq!(r["read_file"], false);
