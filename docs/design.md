@@ -91,3 +91,29 @@ summary from stdout. The child:
 Windows has the time and size limits only. A file that fails to parse, or
 kills its reader, is marked failed and the device is still found by its name.
 `freebv-srv extract selftest` prints which limits hold on this machine.
+
+## Notes and readings sync
+
+The FreeBV app keeps notes, reading sets and readings per boardview. Each
+record has an id, an update time and, once deleted, a tombstone, so two
+copies edited apart can always be merged: for each record the copy with the
+later update time wins, and a delete wins over the copy it deleted.
+
+The server keeps each user's records and merges with the same rule:
+
+- `POST /sync` sends records changed on a computer. The server stores each
+  one only if it is newer than its own copy, so sending an old copy or the
+  same copy twice changes nothing.
+- `GET /sync?since=<cursor>` returns records stored after that point, in
+  the order they were stored. A computer that was offline for a day asks
+  with its last cursor and gets only the changes, a few KB.
+
+Records belong to the user who sent them. Another user sending the same
+record id gets their own copy; it never changes yours. A note's photos must
+be files the user can already read (upload them as private files first).
+
+Each user has a limit for notes and readings (`private_notes_quota`, 50 MB
+by default, per-user overrides in the admin panel); deletes are always
+taken, so a full account can still free space. One record may be at most
+64 KB of JSON. The admin switch `private_notes_enabled` turns sync off for
+everyone. Sharing notes and readings with other people comes with groups.

@@ -186,6 +186,25 @@ CREATE TABLE index_queue (
     device_id TEXT PRIMARY KEY
 ) STRICT, WITHOUT ROWID;
 "#,
+    r#"
+-- Synced notes, reading sets and readings (see freebv_api::sync). Each is
+-- kept per owner: a record id pushed by someone else is a different row.
+CREATE TABLE records (
+    owner_id   TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    id         TEXT NOT NULL,
+    board      BLOB NOT NULL,
+    kind       TEXT NOT NULL CHECK (kind IN ('note', 'set', 'reading')),
+    body       TEXT NOT NULL,                   -- the record as JSON
+    updated_ms INTEGER NOT NULL,
+    seq        INTEGER NOT NULL,                -- order of change, for pulls
+    PRIMARY KEY (owner_id, id)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX records_seq ON records(owner_id, seq);
+
+-- One counter for every change to records.
+CREATE TABLE sync_seq (n INTEGER NOT NULL) STRICT;
+INSERT INTO sync_seq (n) VALUES (0);
+"#,
 ];
 
 /// The database.
@@ -1324,4 +1343,97 @@ pub fn index_queue(c: &Connection, n: usize) -> Result<Vec<String>, DbError> {
 pub fn unqueue_index(c: &Connection, id: &str) -> Result<(), DbError> {
     c.execute("DELETE FROM index_queue WHERE device_id = ?1", [id])?;
     Ok(())
+}
+
+// ---- synced records -------------------------------------------------------
+
+/// A stored record: its board, kind and JSON.
+pub struct RecordRow {
+    pub seq: u64,
+    pub board: BlobHash,
+    pub kind: String,
+    pub body: String,
+}
+
+/// Bytes the user's synced records take.
+pub fn records_used(c: &Connection, owner: &str) -> Result<u64, DbError> {
+    let n: i64 = c.query_row(
+        "SELECT COALESCE(SUM(length(body)), 0) FROM records WHERE owner_id = ?1",
+        [owner],
+        |r| r.get(0),
+    )?;
+    Ok(n as u64)
+}
+
+/// The user's copy of record `id`: (kind, JSON).
+pub fn record(c: &Connection, owner: &str, id: &str) -> Result<Option<(String, String)>, DbError> {
+    Ok(c.query_row(
+        "SELECT kind, body FROM records WHERE owner_id = ?1 AND id = ?2",
+        [owner, id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()?)
+}
+
+/// Stores a record, giving it the next change number.
+pub fn put_record(
+    c: &Connection,
+    owner: &str,
+    id: &str,
+    board: &BlobHash,
+    kind: &str,
+    body: &str,
+    updated_ms: u64,
+) -> Result<(), DbError> {
+    let seq: i64 = c.query_row("UPDATE sync_seq SET n = n + 1 RETURNING n", [], |r| {
+        r.get(0)
+    })?;
+    c.execute(
+        "INSERT INTO records (owner_id, id, board, kind, body, updated_ms, seq)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(owner_id, id) DO UPDATE SET board = excluded.board,
+             body = excluded.body, updated_ms = excluded.updated_ms, seq = excluded.seq",
+        params![
+            owner,
+            id,
+            board.as_bytes().as_slice(),
+            kind,
+            body,
+            updated_ms as i64,
+            seq
+        ],
+    )?;
+    Ok(())
+}
+
+/// The user's records changed after `since`, oldest change first.
+pub fn records_since(
+    c: &Connection,
+    owner: &str,
+    since: u64,
+    limit: usize,
+) -> Result<Vec<RecordRow>, DbError> {
+    let mut st = c.prepare(
+        "SELECT seq, board, kind, body FROM records
+         WHERE owner_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
+    )?;
+    let rows = st
+        .query_map(params![owner, since as i64, limit as i64], |r| {
+            let board: Vec<u8> = r.get(1)?;
+            Ok((r.get::<_, i64>(0)?, board, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|(seq, board, kind, body)| {
+            let b: [u8; 32] = board
+                .try_into()
+                .map_err(|_| DbError::Corrupt("record board hash".into()))?;
+            Ok(RecordRow {
+                seq: seq as u64,
+                board: BlobHash::from_bytes(b),
+                kind,
+                body,
+            })
+        })
+        .collect()
 }

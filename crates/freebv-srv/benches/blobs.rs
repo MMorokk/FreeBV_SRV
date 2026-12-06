@@ -1,4 +1,4 @@
-//! Blob path and search benchmarks. CI compares these against `main` and fails a PR
+//! Blob path, search and sync benchmarks. CI compares these against `main` and fails a PR
 //! that makes any of them more than 10% slower.
 
 #![allow(clippy::unwrap_used)]
@@ -124,5 +124,93 @@ fn search_benches(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(blob, benches, search_benches);
+fn sync_items(n: usize, text: &str) -> Vec<freebv_srv::sync::Incoming> {
+    use freebv_api::freebv_proto::{Note, Target};
+    use freebv_api::sync::{SyncItem, SyncRecord};
+    (0..n)
+        .map(|i| {
+            let n = Note::new(
+                Target::Net {
+                    net: format!("PP3V3_S{i}"),
+                },
+                &format!("{text} {i}"),
+            );
+            freebv_srv::sync::check(SyncItem {
+                board: freebv_api::BlobHash::from_bytes([1; 32]),
+                record: SyncRecord::Note(n),
+            })
+            .unwrap()
+        })
+        .collect()
+}
+
+/// A user with 20,000 synced notes: pushing 1,000 more and pulling a page.
+fn sync_benches(c: &mut Criterion) {
+    use freebv_srv::db::{self, Db, UserRow};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let db = Db::memory().unwrap();
+    rt.block_on(db.run(|c| {
+        db::insert_user(
+            c,
+            &UserRow {
+                id: "u1".into(),
+                username: "ana".into(),
+                password_hash: String::new(),
+                role: "reader".into(),
+                private_files_quota: None,
+                private_notes_quota: None,
+                bonus_bytes: 0,
+                suspended: false,
+                trusted: false,
+                created: 0,
+                totp_enabled: false,
+            },
+        )?;
+        Ok(())
+    }))
+    .unwrap();
+    for _ in 0..20 {
+        let items = sync_items(1000, "replaced the cap next to");
+        rt.block_on(db.run(move |c| freebv_srv::sync::store(c, "u1", items, u64::MAX)))
+            .unwrap()
+            .unwrap();
+    }
+    let mut g = c.benchmark_group("sync");
+    g.sample_size(20);
+    // The same 1,000 notes edited again each time, so the table stays the
+    // same size from run to run.
+    let base: Vec<_> = sync_items(1000, "reflowed");
+    let edit = std::cell::Cell::new(0u64);
+    g.bench_function("push_1000_edited_notes", |b| {
+        b.iter_batched(
+            || {
+                edit.set(edit.get() + 1);
+                base.iter()
+                    .map(|i| {
+                        let mut item = i.item().clone();
+                        if let freebv_api::sync::SyncRecord::Note(n) = &mut item.record {
+                            n.meta.updated_ms += edit.get();
+                        }
+                        freebv_srv::sync::check(item).unwrap()
+                    })
+                    .collect::<Vec<_>>()
+            },
+            |items| {
+                rt.block_on(db.run(move |c| freebv_srv::sync::store(c, "u1", items, u64::MAX)))
+                    .unwrap()
+                    .unwrap()
+            },
+            criterion::BatchSize::LargeInput,
+        )
+    });
+    g.bench_function("pull_500_of_20000", |b| {
+        b.iter(|| {
+            rt.block_on(db.run(|c| db::records_since(c, "u1", 10_000, 500)))
+                .unwrap()
+        })
+    });
+    g.finish();
+}
+
+criterion_group!(blob, benches, search_benches, sync_benches);
 criterion_main!(blob);

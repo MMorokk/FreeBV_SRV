@@ -293,6 +293,7 @@ pub fn router(state: AppState) -> Router {
         .route("/blobs/missing", post(routes::blobs_missing))
         .route("/devices", get(devices::list).post(devices::create))
         .route("/search", get(devices::search))
+        .route("/sync", get(crate::sync::pull).post(crate::sync::push))
         .route(
             "/devices/{id}",
             get(devices::get)

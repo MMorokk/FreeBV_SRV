@@ -65,6 +65,11 @@ pub struct Me {
     pub permissions: Vec<String>,
     pub private_files_used: u64,
     pub private_files_quota: u64,
+    /// Bytes the user's synced notes and readings take, and their limit.
+    #[serde(default)]
+    pub private_notes_used: u64,
+    #[serde(default)]
+    pub private_notes_quota: u64,
     /// Two-factor sign-in is on for this account.
     #[serde(default)]
     pub two_factor: bool,
