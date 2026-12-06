@@ -189,8 +189,30 @@ fn ask(e: &Entry) -> Answer {
 }
 
 /// Signs `data` with a secret key in minisign's text format.
+/// The secret key as minisign reads it: an `untrusted comment:` line, then
+/// the key. Secrets pasted without the comment line (or with Windows line
+/// ends or extra blank lines) are accepted too.
+fn key_box(secret_key: &str) -> Res<String> {
+    let lines: Vec<&str> = secret_key
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    match lines.as_slice() {
+        [c, k] if c.starts_with("untrusted comment:") => Ok(format!("{c}\n{k}\n")),
+        [k] if !k.starts_with("untrusted comment:") => {
+            Ok(format!("untrusted comment: minisign secret key\n{k}\n"))
+        }
+        _ => Err(
+            "secret key: put the whole minisign.key file in FREEBV_LIST_KEY \
+                  (its comment line and the key line)"
+                .to_owned(),
+        ),
+    }
+}
+
 pub fn sign(data: &[u8], secret_key: &str, trusted: &str) -> Res<String> {
-    let sk = minisign::SecretKeyBox::from_string(secret_key)
+    let sk = minisign::SecretKeyBox::from_string(&key_box(secret_key)?)
         .and_then(|b| b.into_unencrypted_secret_key())
         .map_err(|e| format!("secret key: {e}"))?;
     let sig = minisign::sign(None, &sk, std::io::Cursor::new(data), Some(trusted), None)
@@ -379,6 +401,13 @@ mod tests {
         let other = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
         let other = freebv_client::key_line(&other.pk.to_box().unwrap().into_string()).unwrap();
         assert!(freebv_client::verify_list(b"{\"list\":1}", &sig, &other).is_err());
+        // Pasted secrets: key line only, Windows line ends, stray blank lines.
+        let key_only = sk.lines().nth(1).unwrap();
+        for k in [key_only.to_owned(), sk.replace('\n', "\r\n\n")] {
+            let sig = sign(b"x", &k, "test").unwrap();
+            freebv_client::verify_list(b"x", &sig, &pk).unwrap();
+        }
+        assert!(sign(b"x", "untrusted comment: only", "test").is_err());
     }
 }
 

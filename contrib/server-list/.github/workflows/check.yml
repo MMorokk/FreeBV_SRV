@@ -14,14 +14,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # The tool from FREEBV_LIST_REV if set, else the newest FreeBV_SRV
+      # commit; cached per commit so a new release is picked up.
+      - name: Pick freebv-list version
+        id: rev
+        run: |
+          rev="${{ vars.FREEBV_LIST_REV }}"
+          test -n "$rev" || rev=$(git ls-remote https://github.com/MMorokk/FreeBV_SRV HEAD | cut -f1)
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
         with:
           path: ~/.cargo/bin/freebv-list
-          key: freebv-list-${{ vars.FREEBV_LIST_REV || 'main' }}
+          key: freebv-list-${{ steps.rev.outputs.rev }}
       - name: Install freebv-list
         run: |
           test -x ~/.cargo/bin/freebv-list || cargo install --locked \
-            --git https://github.com/MMorokk/FreeBV_SRV \
-            ${{ vars.FREEBV_LIST_REV && format('--rev {0}', vars.FREEBV_LIST_REV) || '' }} \
+            --git https://github.com/MMorokk/FreeBV_SRV --rev ${{ steps.rev.outputs.rev }} \
             freebv-list
       - run: freebv-list check .
