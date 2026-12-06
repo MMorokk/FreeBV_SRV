@@ -171,6 +171,17 @@ async fn serve(cfg: Config) -> Res {
     tokio::spawn(housekeeping(state.clone()));
     let listener = tokio::net::TcpListener::bind(cfg.listen).await?;
     tracing::info!("listening on https://{}", cfg.listen);
+    let _lan = if cfg.lan_discovery {
+        let name = state
+            .db
+            .run(|c| freebv_srv::db::settings(c))
+            .await
+            .map(|s| s.name)
+            .unwrap_or_default();
+        freebv_srv::lan::announce(&name, cfg.listen)
+    } else {
+        None
+    };
     if !tls.fingerprint.is_empty() {
         tracing::info!(
             "certificate SHA-256 {}{}",

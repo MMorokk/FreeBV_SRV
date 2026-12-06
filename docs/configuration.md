@@ -9,6 +9,7 @@ are an error, so typos don't go unnoticed.
 ```toml
 listen = "0.0.0.0:8443"      # address and port (FREEBV_LISTEN, --listen)
 data_dir = "data"            # database, files, certificate (FREEBV_DATA_DIR, --data-dir)
+lan_discovery = true         # announce on the local network (off when listening on localhost)
 
 [tls]                        # see https.md
 # cert = "fullchain.pem"
