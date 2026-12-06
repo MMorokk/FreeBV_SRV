@@ -44,6 +44,7 @@ Defaults for a new server:
 | Name, description, rules, community links | "FreeBV server", empty |
 | Join mode | Private |
 | Anonymous browsing on public servers | Off |
+| Guests may send boards for review (public servers) | Off |
 | Allowed content | Everything (or open licences only) |
 | Private files / private notes and readings | On / On |
 | Private files per person | 2 GB |
