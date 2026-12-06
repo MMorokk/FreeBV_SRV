@@ -15,7 +15,10 @@
 
 #![forbid(unsafe_code)]
 
+mod lists;
 mod tls;
+
+pub use lists::{fetch_server_list, key_line, verify as verify_list, FetchedList};
 
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
@@ -83,6 +86,8 @@ pub enum ClientError {
     Tls(#[from] rustls::Error),
     #[error("i/o: {0}")]
     Io(#[from] io::Error),
+    #[error("server list: {0}")]
+    List(String),
 }
 
 impl ClientError {

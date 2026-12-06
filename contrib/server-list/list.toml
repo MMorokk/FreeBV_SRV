@@ -1,0 +1,6 @@
+# The list's name and description, shown in the FreeBV server browser.
+name = "FreeBV community servers"
+description = "Public FreeBV servers, added by pull request and checked every day."
+homepage = "https://github.com/OWNER/REPO"
+# Servers that stop answering stay listed this many days, then drop out.
+drop_after_days = 7

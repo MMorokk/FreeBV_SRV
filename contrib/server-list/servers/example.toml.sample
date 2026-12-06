@@ -1,0 +1,11 @@
+# Copy to servers/<your-server>.toml (lowercase, dashes) and open a pull request.
+
+# Address of the server, as people type it in FreeBV.
+address = "boards.example.org:8443"
+
+# Only for a self-signed certificate: the output of `freebv-srv fingerprint`.
+# Leave it out with Let's Encrypt or another public certificate.
+# fingerprint = "AB:CD:..."
+
+# Up to 16 short tags: region, language, what the server is about.
+tags = ["eu", "laptops"]

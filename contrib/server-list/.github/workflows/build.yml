@@ -1,0 +1,44 @@
+# Asks every server for its info once a day and publishes the signed list.
+name: Build list
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  push:
+    branches: [main]
+    paths: ["servers/**", "list.toml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-list
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/freebv-list
+          key: freebv-list-${{ vars.FREEBV_LIST_REV || 'main' }}
+      - name: Install freebv-list
+        run: |
+          test -x ~/.cargo/bin/freebv-list || cargo install --locked \
+            --git https://github.com/MMorokk/FreeBV_SRV \
+            ${{ vars.FREEBV_LIST_REV && format('--rev {0}', vars.FREEBV_LIST_REV) || '' }} \
+            freebv-list
+      - name: Build and sign
+        env:
+          FREEBV_LIST_KEY: ${{ secrets.FREEBV_LIST_KEY }}
+        run: freebv-list build . && freebv-list verify .
+      - name: Publish
+        run: |
+          git config user.name "freebv-list"
+          git config user.email "freebv-list@users.noreply.github.com"
+          git add servers.json servers.json.minisig
+          git diff --cached --quiet || git commit -m "Update server list"
+          git push
