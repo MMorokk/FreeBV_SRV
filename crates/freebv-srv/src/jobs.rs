@@ -99,6 +99,10 @@ pub async fn index_pending(st: &crate::app::AppState, batch: usize) -> Result<us
             for id in ids {
                 db::unqueue_index(c, &id)?;
                 let row = db::device(c, &id)?;
+                let groups: Vec<String> = db::device_shares(c, &id)?
+                    .into_iter()
+                    .map(|(g, _, _)| g)
+                    .collect();
                 let mut files = Vec::new();
                 if let Some(r) = &row {
                     for f in &r.device.files {
@@ -107,7 +111,7 @@ pub async fn index_pending(st: &crate::app::AppState, batch: usize) -> Result<us
                         }
                     }
                 }
-                rows.push((id, row, files));
+                rows.push((id, row, groups, files));
             }
             Ok(rows)
         })
@@ -115,12 +119,18 @@ pub async fn index_pending(st: &crate::app::AppState, batch: usize) -> Result<us
     if rows.is_empty() {
         return Ok(done);
     }
-    let ids: Vec<String> = rows.iter().map(|(id, _, _)| id.clone()).collect();
+    let ids: Vec<String> = rows.iter().map(|(id, _, _, _)| id.clone()).collect();
     let search = st.search.clone();
     let res = tokio::task::spawn_blocking(move || {
-        for (id, row, files) in &rows {
+        for (id, row, groups, files) in &rows {
             match row {
-                Some(r) => search.put(&r.device, r.visibility, r.owner_id.as_deref(), files)?,
+                Some(r) => search.put(
+                    &r.device,
+                    r.visibility,
+                    r.owner_id.as_deref(),
+                    groups,
+                    files,
+                )?,
                 None => search.remove(id)?,
             }
         }

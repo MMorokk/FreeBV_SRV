@@ -102,6 +102,7 @@ fn search_index() -> Search {
             &dev,
             vis,
             Some(&owner),
+            &[],
             &[(FileKind::Boardview, sum), (FileKind::Schematic, pdf)],
         )
         .unwrap();
@@ -114,10 +115,10 @@ fn search_benches(c: &mut Criterion) {
     let s = search_index();
     let mut g = c.benchmark_group("search");
     g.bench_function("query_part_300_devices", |b| {
-        b.iter(|| s.search("U1501234", Some("user3"), 20).unwrap())
+        b.iter(|| s.search("U1501234", Some("user3"), &[], 20).unwrap())
     });
     g.bench_function("query_two_words_300_devices", |b| {
-        b.iter(|| s.search("charger cd3100", None, 20).unwrap())
+        b.iter(|| s.search("charger cd3100", None, &[], 20).unwrap())
     });
     g.sample_size(10);
     g.bench_function("index_300_devices", |b| b.iter(search_index));

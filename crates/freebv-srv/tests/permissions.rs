@@ -68,6 +68,18 @@ fn cases() -> Vec<Case> {
         },
         Case {
             method: M::GET,
+            path: "/groups",
+            body: None,
+            allowed: &["admin", "moderator", "uploader", "reader"],
+        },
+        Case {
+            method: M::POST,
+            path: "/groups",
+            body: Some(|| json!({"name": "matrix"})),
+            allowed: &["admin", "moderator", "uploader", "reader"],
+        },
+        Case {
+            method: M::GET,
             path: "/search?q=matrix",
             body: None,
             allowed: &["admin", "moderator", "uploader", "reader"],

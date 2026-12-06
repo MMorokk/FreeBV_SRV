@@ -117,3 +117,27 @@ by default, per-user overrides in the admin panel); deletes are always
 taken, so a full account can still free space. One record may be at most
 64 KB of JSON. The admin switch `private_notes_enabled` turns sync off for
 everyone. Sharing notes and readings with other people comes with groups.
+
+## Groups and sharing
+
+A group is a list of people on one server, such as the technicians of a
+shop. Anyone who can read the server can make groups (up to 50 each, 500
+members per group). The person who makes a group owns it and is a manager;
+managers add and remove members, make others managers, and rename it. Only
+the owner deletes it. Anyone can leave a group. People outside a group can't
+see that it exists.
+
+A device's owner can share it with a group they are in, either to view or to
+edit:
+
+- Members can then list, search, open and download it, even when it is
+  private.
+- With editing, they can also change its name, details and files. They
+  can't change who sees it, change its sharing or delete it. Editing a
+  private device also needs their own `private.files` permission, because
+  files they add count as theirs.
+- Leaving the group, the share being removed, or the group being deleted
+  takes the access away at once. Search follows within seconds, and every
+  search hit is checked against the database first anyway.
+
+Every group and sharing change is in the audit log.

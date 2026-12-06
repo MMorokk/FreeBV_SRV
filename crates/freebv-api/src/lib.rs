@@ -14,6 +14,7 @@ pub mod auth;
 pub mod blob;
 pub mod device;
 pub mod error;
+pub mod group;
 pub mod info;
 pub mod join;
 pub mod perm;

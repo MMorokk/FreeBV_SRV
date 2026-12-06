@@ -205,7 +205,40 @@ CREATE INDEX records_seq ON records(owner_id, seq);
 CREATE TABLE sync_seq (n INTEGER NOT NULL) STRICT;
 INSERT INTO sync_seq (n) VALUES (0);
 "#,
+    r#"
+-- Groups of people who share devices (see freebv_api::group).
+CREATE TABLE groups (
+    id       TEXT PRIMARY KEY,
+    name     TEXT NOT NULL,
+    owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created  INTEGER NOT NULL
+) STRICT;
+CREATE INDEX groups_owner ON groups(owner_id);
+CREATE TABLE group_members (
+    group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    user_id  TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    manager  INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (group_id, user_id)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX group_members_user ON group_members(user_id);
+CREATE TABLE device_shares (
+    device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    group_id  TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    can_edit  INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (device_id, group_id)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX device_shares_group ON device_shares(group_id);
+"#,
 ];
+
+/// SQL true when device `d` is shared with the user bound at `{u}`
+/// through a group they are in.
+fn shared_with(u: &str) -> String {
+    format!(
+        "d.id IN (SELECT s.device_id FROM device_shares s \
+         JOIN group_members m ON m.group_id = s.group_id WHERE m.user_id = {u})"
+    )
+}
 
 /// The database.
 #[derive(Clone, Debug)]
@@ -525,6 +558,11 @@ pub fn can_read_blob(c: &Connection, hash: &BlobHash, user: &str) -> Result<bool
          UNION ALL
          SELECT 1 FROM device_files f JOIN devices d ON d.id = f.device_id
          WHERE f.hash = ?1 AND (d.visibility = 'public' OR d.owner = ?2)
+         UNION ALL
+         SELECT 1 FROM device_files f
+         JOIN device_shares s ON s.device_id = f.device_id
+         JOIN group_members m ON m.group_id = s.group_id
+         WHERE f.hash = ?1 AND m.user_id = ?2
          LIMIT 1",
         params![hash.as_bytes().as_slice(), user],
         |_| Ok(()),
@@ -556,7 +594,10 @@ pub fn blob_in_device(
     Ok(c.query_row(
         "SELECT 1 FROM device_files f JOIN devices d ON d.id = f.device_id
          WHERE f.hash = ?1 AND d.id = ?2
-           AND (d.visibility IN ('public', 'unlisted') OR d.owner = ?3)",
+           AND (d.visibility IN ('public', 'unlisted') OR d.owner = ?3
+                OR d.id IN (SELECT s.device_id FROM device_shares s
+                            JOIN group_members m ON m.group_id = s.group_id
+                            WHERE m.user_id = ?3))",
         params![hash.as_bytes().as_slice(), device, user],
         |_| Ok(()),
     )
@@ -573,6 +614,9 @@ pub struct DeviceRow {
     pub visibility: freebv_api::device::Visibility,
     pub owner_id: Option<String>,
     pub owner_name: String,
+    /// Filled by [`device_for`]: `Some(can_edit)` when the viewer gets
+    /// access through a group share.
+    pub shared: Option<bool>,
 }
 
 fn device_from_row(
@@ -595,7 +639,23 @@ fn parse_device(
             .ok_or_else(|| DbError::Corrupt(format!("visibility {vis:?}")))?,
         owner_id,
         owner_name,
+        shared: None,
     })
+}
+
+/// [`device`], with the group access of `viewer` filled in.
+pub fn device_for(
+    c: &Connection,
+    id: &str,
+    viewer: Option<&str>,
+) -> Result<Option<DeviceRow>, DbError> {
+    let Some(mut row) = device(c, id)? else {
+        return Ok(None);
+    };
+    if let Some(v) = viewer {
+        row.shared = shared_access(c, id, v)?;
+    }
+    Ok(Some(row))
 }
 
 const DEVICE_COLS: &str = "d.json, d.visibility, d.owner, u.username \
@@ -676,7 +736,10 @@ pub fn list_devices(
         sql += &format!("d.owner = {p}");
     } else {
         let p = arg(me, &mut args);
-        sql += &format!("(d.visibility = 'public' OR d.owner = {p})");
+        sql += &format!(
+            "(d.visibility = 'public' OR d.owner = {p} OR {})",
+            shared_with(&p)
+        );
     }
     for w in words {
         let esc = w
@@ -1436,4 +1499,189 @@ pub fn records_since(
             })
         })
         .collect()
+}
+
+// ---- groups -------------------------------------------------------------
+
+pub struct GroupRow {
+    pub id: String,
+    pub name: String,
+    pub owner_id: String,
+    pub owner_name: String,
+}
+
+pub fn group(c: &Connection, id: &str) -> Result<Option<GroupRow>, DbError> {
+    Ok(c.query_row(
+        "SELECT g.id, g.name, g.owner_id, u.username FROM groups g
+             JOIN users u ON u.id = g.owner_id WHERE g.id = ?1",
+        [id],
+        |r| {
+            Ok(GroupRow {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                owner_id: r.get(2)?,
+                owner_name: r.get(3)?,
+            })
+        },
+    )
+    .optional()?)
+}
+
+/// Groups `user` is in, by name.
+pub fn groups_of(c: &Connection, user: &str) -> Result<Vec<GroupRow>, DbError> {
+    let mut st = c.prepare(
+        "SELECT g.id, g.name, g.owner_id, u.username FROM groups g
+         JOIN group_members m ON m.group_id = g.id
+         JOIN users u ON u.id = g.owner_id
+         WHERE m.user_id = ?1 ORDER BY g.name, g.id",
+    )?;
+    let v = st
+        .query_map([user], |r| {
+            Ok(GroupRow {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                owner_id: r.get(2)?,
+                owner_name: r.get(3)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(v)
+}
+
+/// Ids of the groups `user` is in.
+pub fn group_ids_of(c: &Connection, user: &str) -> Result<Vec<String>, DbError> {
+    let mut st = c.prepare("SELECT group_id FROM group_members WHERE user_id = ?1")?;
+    let v = st
+        .query_map([user], |r| r.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    Ok(v)
+}
+
+pub fn groups_owned(c: &Connection, user: &str) -> Result<usize, DbError> {
+    let n: i64 = c.query_row(
+        "SELECT COUNT(*) FROM groups WHERE owner_id = ?1",
+        [user],
+        |r| r.get(0),
+    )?;
+    Ok(n as usize)
+}
+
+pub fn insert_group(c: &Connection, id: &str, name: &str, owner: &str) -> Result<(), DbError> {
+    c.execute(
+        "INSERT INTO groups (id, name, owner_id, created) VALUES (?1, ?2, ?3, ?4)",
+        params![id, name, owner, now()],
+    )?;
+    set_member(c, id, owner, true)
+}
+
+pub fn rename_group(c: &Connection, id: &str, name: &str) -> Result<(), DbError> {
+    c.execute(
+        "UPDATE groups SET name = ?2 WHERE id = ?1",
+        params![id, name],
+    )?;
+    Ok(())
+}
+
+/// Deletes a group; returns the devices that were shared with it.
+pub fn delete_group(c: &Connection, id: &str) -> Result<Vec<String>, DbError> {
+    let mut st = c.prepare("SELECT device_id FROM device_shares WHERE group_id = ?1")?;
+    let devices = st
+        .query_map([id], |r| r.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    c.execute("DELETE FROM groups WHERE id = ?1", [id])?;
+    Ok(devices)
+}
+
+/// Members of a group: (user id, username, manager), by name.
+pub fn members(c: &Connection, group: &str) -> Result<Vec<(String, String, bool)>, DbError> {
+    let mut st = c.prepare(
+        "SELECT u.id, u.username, m.manager FROM group_members m
+         JOIN users u ON u.id = m.user_id WHERE m.group_id = ?1 ORDER BY u.username",
+    )?;
+    let v = st
+        .query_map([group], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(v)
+}
+
+/// `Some(manager)` when `user` is in `group`.
+pub fn membership(c: &Connection, group: &str, user: &str) -> Result<Option<bool>, DbError> {
+    Ok(c.query_row(
+        "SELECT manager FROM group_members WHERE group_id = ?1 AND user_id = ?2",
+        [group, user],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional()?
+    .map(|m| m != 0))
+}
+
+pub fn set_member(c: &Connection, group: &str, user: &str, manager: bool) -> Result<(), DbError> {
+    c.execute(
+        "INSERT INTO group_members (group_id, user_id, manager) VALUES (?1, ?2, ?3)
+         ON CONFLICT(group_id, user_id) DO UPDATE SET manager = excluded.manager",
+        params![group, user, manager as i64],
+    )?;
+    Ok(())
+}
+
+pub fn remove_member(c: &Connection, group: &str, user: &str) -> Result<(), DbError> {
+    c.execute(
+        "DELETE FROM group_members WHERE group_id = ?1 AND user_id = ?2",
+        [group, user],
+    )?;
+    Ok(())
+}
+
+pub fn member_count(c: &Connection, group: &str) -> Result<usize, DbError> {
+    let n: i64 = c.query_row(
+        "SELECT COUNT(*) FROM group_members WHERE group_id = ?1",
+        [group],
+        |r| r.get(0),
+    )?;
+    Ok(n as usize)
+}
+
+/// `Some(can_edit)` when `device` is shared with a group `user` is in
+/// (editing wins if several groups give access).
+pub fn shared_access(c: &Connection, device: &str, user: &str) -> Result<Option<bool>, DbError> {
+    let v: Option<i64> = c.query_row(
+        "SELECT MAX(s.can_edit) FROM device_shares s
+         JOIN group_members m ON m.group_id = s.group_id
+         WHERE s.device_id = ?1 AND m.user_id = ?2",
+        [device, user],
+        |r| r.get(0),
+    )?;
+    Ok(v.map(|x| x != 0))
+}
+
+/// Groups a device is shared with: (group id, name, can_edit).
+pub fn device_shares(c: &Connection, device: &str) -> Result<Vec<(String, String, bool)>, DbError> {
+    let mut st = c.prepare(
+        "SELECT g.id, g.name, s.can_edit FROM device_shares s
+         JOIN groups g ON g.id = s.group_id WHERE s.device_id = ?1 ORDER BY g.name",
+    )?;
+    let v = st
+        .query_map([device], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(v)
+}
+
+pub fn set_share(c: &Connection, device: &str, group: &str, can_edit: bool) -> Result<(), DbError> {
+    c.execute(
+        "INSERT INTO device_shares (device_id, group_id, can_edit) VALUES (?1, ?2, ?3)
+         ON CONFLICT(device_id, group_id) DO UPDATE SET can_edit = excluded.can_edit",
+        params![device, group, can_edit as i64],
+    )?;
+    Ok(())
+}
+
+pub fn remove_share(c: &Connection, device: &str, group: &str) -> Result<bool, DbError> {
+    Ok(c.execute(
+        "DELETE FROM device_shares WHERE device_id = ?1 AND group_id = ?2",
+        [device, group],
+    )? > 0)
 }

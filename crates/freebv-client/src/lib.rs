@@ -30,6 +30,7 @@ use freebv_api::auth::{
 };
 use freebv_api::blob::{self, BlobStored, Encoding, MissingRequest, MissingResponse};
 use freebv_api::device::{DeviceInfo, DeviceList, DeviceQuery, Id, SaveDevice};
+use freebv_api::group::{Group, GroupList, MemberUpdate, SaveGroup, ShareUpdate};
 use freebv_api::info::ServerInfo;
 use freebv_api::join::{
     CreateInvite, Invite, InviteCreated, JoinRequest, JoinState, JoinStatus, JoinStatusRequest,
@@ -567,6 +568,64 @@ impl Client {
     pub fn search(&self, q: &SearchQuery) -> Result<SearchResults> {
         parse(self.send(self.req(Method::GET, "/search").query(q))?)
     }
+    // ---- groups and sharing ----
+
+    /// The groups the caller is in.
+    pub fn groups(&self) -> Result<GroupList> {
+        self.get("/groups")
+    }
+    pub fn create_group(&self, name: &str) -> Result<Group> {
+        self.call(
+            Method::POST,
+            "/groups",
+            &SaveGroup {
+                name: name.to_owned(),
+            },
+        )
+    }
+    pub fn rename_group(&self, id: &str, name: &str) -> Result<Group> {
+        self.call(
+            Method::PATCH,
+            &format!("/groups/{id}"),
+            &SaveGroup {
+                name: name.to_owned(),
+            },
+        )
+    }
+    pub fn delete_group(&self, id: &str) -> Result<()> {
+        check(self.send(self.req(Method::DELETE, &format!("/groups/{id}")))?).map(drop)
+    }
+    /// Adds `username` to a group, or changes whether they manage it.
+    pub fn set_member(&self, group: &str, username: &str, manager: bool) -> Result<Group> {
+        self.call(
+            Method::PUT,
+            &format!("/groups/{group}/members/{username}"),
+            &MemberUpdate { manager },
+        )
+    }
+    /// Removes someone from a group; your own name leaves it.
+    pub fn remove_member(&self, group: &str, username: &str) -> Result<()> {
+        check(self.send(self.req(
+            Method::DELETE,
+            &format!("/groups/{group}/members/{username}"),
+        ))?)
+        .map(drop)
+    }
+    /// Shares one of your devices with a group you are in.
+    pub fn share_device(&self, device: &Id, group: &str, can_edit: bool) -> Result<()> {
+        check(
+            self.send(
+                self.req(Method::PUT, &format!("/devices/{device}/shares/{group}"))
+                    .json(&ShareUpdate { can_edit }),
+            )?,
+        )
+        .map(drop)
+    }
+    pub fn unshare_device(&self, device: &Id, group: &str) -> Result<()> {
+        check(self.send(self.req(Method::DELETE, &format!("/devices/{device}/shares/{group}")))?)
+            .map(drop)
+    }
+
     // ---- notes and readings sync ----
 
     /// Sends records changed on this computer; the server keeps the newer
