@@ -322,3 +322,46 @@ fn a_changed_certificate_is_refused() {
 fn http_addresses_are_refused() {
     assert!(Client::new("http://127.0.0.1:8443", Trust::System).is_err());
 }
+
+#[test]
+fn ai_settings_key_and_status() {
+    let s = start();
+    let mut c = Client::new(&s.addr, Trust::Pinned(s.fingerprint.clone())).unwrap();
+    c.setup(&s.setup_token, "morok", "correct horse battery")
+        .unwrap();
+    let tf = c.two_factor_begin("correct horse battery").unwrap();
+    let secret = freebv_srv::totp::unbase32(&tf.secret).unwrap();
+    let code = |shift: u64| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        format!(
+            "{:06}",
+            freebv_srv::totp::code_at(&secret, now / 30 + shift)
+        )
+    };
+    c.two_factor_enable(&code(0)).unwrap();
+
+    assert!(!c.ai_status().unwrap().enabled);
+    let mut a = c.ai_admin().unwrap();
+    assert!(a.key.is_none());
+    assert!(a.known_models.iter().any(|m| m.id == "claude-haiku-5-5"));
+    a.settings.enabled = true;
+    a.settings.models = vec!["claude-haiku-5-5".into()];
+    c.set_ai_settings(&a.settings).unwrap();
+    // On, but no key yet.
+    assert!(!c.ai_status().unwrap().enabled);
+    let a = c
+        .set_ai_key(Some("sk-ant-made-up-test-key-0000"), &code(1))
+        .unwrap();
+    assert_eq!(a.key.as_deref(), Some("sk-ant-\u{2026}0000"));
+    let st = c.ai_status().unwrap();
+    assert!(st.enabled && st.needs_age_confirmation && !st.available);
+    c.ai_confirm_age().unwrap();
+    let st = c.ai_status().unwrap();
+    assert!(st.available, "{:?}", st.reason);
+    assert_eq!(st.models[0].id, "claude-haiku-5-5");
+    assert!(c.ai_ledger(None).unwrap().is_empty());
+    assert!(c.info().unwrap().features.iter().any(|f| f == "ai"));
+}

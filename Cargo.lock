@@ -1212,6 +1212,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "freebv-ai"
+version = "0.1.0-alpha.10"
+source = "git+https://github.com/MMorokk/FreeBV?rev=39e3142a715ffe67bd3c16e8c12774823c7f5748#39e3142a715ffe67bd3c16e8c12774823c7f5748"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "freebv-api"
 version = "0.1.0-alpha.1"
 dependencies = [
@@ -1299,6 +1309,7 @@ dependencies = [
  "bytes",
  "clap",
  "criterion",
+ "freebv-ai",
  "freebv-api",
  "freebv-formats",
  "futures",
@@ -1317,6 +1328,7 @@ dependencies = [
  "r2d2",
  "r2d2_sqlite",
  "rcgen 0.14.11",
+ "reqwest",
  "rlimit",
  "rusqlite",
  "rustls",
@@ -1335,6 +1347,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "webpki-roots",
  "zstd",
 ]
 

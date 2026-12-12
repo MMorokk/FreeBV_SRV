@@ -62,6 +62,7 @@ Defaults for a new server:
 | Invites per person per 30 days (without unlimited invites) | 3 |
 | Accounts from members' invites wait for review | yes |
 | Admin work needs two-factor sign-in | yes |
+| Shared AI help | Off; its own settings are in [Shared AI help](ai.md) |
 
 ## Join modes
 

@@ -24,6 +24,9 @@ use crate::{devices, join, routes, storage_move};
 /// Largest JSON request body.
 pub const JSON_LIMIT: usize = 1 << 20;
 
+/// Largest AI turn request: a long conversation with tool results.
+pub const AI_LIMIT: usize = 8 << 20;
+
 /// Everything a request handler can reach.
 #[derive(Clone)]
 pub struct AppState(pub Arc<Inner>);
@@ -56,6 +59,8 @@ pub struct Inner {
     /// API requests per client address (`requests_per_minute`); `None`
     /// when off.
     request_limit: std::sync::RwLock<Option<Arc<DefaultKeyedRateLimiter<IpAddr>>>>,
+    /// Server-shared AI: per-member limits and where model calls go.
+    pub ai: crate::ai::AiState,
 }
 
 impl std::ops::Deref for AppState {
@@ -123,6 +128,7 @@ impl AppState {
             index_wake: tokio::sync::Notify::new(),
             extractor: std::sync::Mutex::new(None),
             request_limit: std::sync::RwLock::new(None),
+            ai: crate::ai::AiState::default(),
         }));
         st.set_request_limit(rpm);
         st
@@ -411,6 +417,15 @@ pub fn router(state: AppState) -> Router {
             "/moderation/blocked/{hash}",
             delete(crate::moderation::unblock),
         )
+        .route("/ai", get(crate::ai::status))
+        .route("/ai/confirm-age", post(crate::ai::confirm_age))
+        .route("/ai/ledger", get(crate::ai::ledger))
+        .route("/ai/users/{username}", post(crate::ai::user_action))
+        .route(
+            "/admin/ai",
+            get(crate::ai::get_admin).put(crate::ai::put_settings),
+        )
+        .route("/admin/ai/key", put(crate::ai::put_key))
         .route("/admin/storage", get(storage_move::status))
         .route("/admin/storage/test", post(storage_move::test))
         .route("/admin/storage/move", post(storage_move::start))
@@ -420,13 +435,21 @@ pub fn router(state: AppState) -> Router {
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(30),
         ));
+    // An AI turn waits for the model, which can take minutes.
+    let ai = Router::new()
+        .route("/ai/turn", post(crate::ai::turn))
+        .layer(DefaultBodyLimit::max(AI_LIMIT))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::GATEWAY_TIMEOUT,
+            Duration::from_secs(300),
+        ));
     // Blob transfers stream for as long as they need and enforce their own
     // size limit from the server settings.
     let blobs = Router::new()
         .route("/blobs/{hash}", put(routes::put_blob).get(routes::get_blob))
         .layer(DefaultBodyLimit::disable());
     Router::new()
-        .nest(freebv_api::API_PREFIX, api.merge(blobs))
+        .nest(freebv_api::API_PREFIX, api.merge(ai).merge(blobs))
         .fallback(|| async { AppError::not_found() })
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

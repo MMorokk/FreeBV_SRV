@@ -670,6 +670,7 @@ fn approve_in(
     if let Some(a) = author {
         sdb::credit(c, &dev_id, a)?;
         sdb::add_bonus(c, a, settings.submission_bonus)?;
+        crate::ai::store::reward(c, a, sub_id, &sub.req, &sub.name, &reviewer.id)?;
     }
     sdb::decide(
         c,

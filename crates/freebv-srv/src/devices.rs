@@ -388,9 +388,14 @@ pub async fn delete(
     let name = old.device.name;
     st.db
         .run(move |c| {
-            db::delete_device(c, &id)?;
-            db::queue_device_id(c, &id)?;
-            db::audit(c, Some(&uid), "device.delete", &id, &name)
+            let tx = c.transaction()?;
+            // Rewards for what was published into it go with it.
+            crate::ai::store::reverse_for_device(&tx, &id, &uid)?;
+            db::delete_device(&tx, &id)?;
+            db::queue_device_id(&tx, &id)?;
+            db::audit(&tx, Some(&uid), "device.delete", &id, &name)?;
+            tx.commit()?;
+            Ok(())
         })
         .await?;
     st.index_wake.notify_one();

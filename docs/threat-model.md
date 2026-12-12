@@ -44,6 +44,8 @@ encryption at rest (decided: TLS only).
 | DoS by storage | uploads, staging, notes | per-user quotas for private files, staged files and notes; largest file setting; open submissions per person | `tests/storage.rs`, `tests/submissions.rs`, `tests/sync.rs` |
 | DoS or worse by a crafted file | parsers, pdfium | parsing runs in a separate `freebv-srv extract` process with memory, CPU-time and file-size limits, no network and (Linux) Landlock; crashes only fail that file | `tests/extract.rs` |
 | Zip bombs | zstd downloads | the client unpacks with a hard size limit and a 128 MiB window | client tests |
+| Misuse of the server's AI key | `/ai/turn` | the server adds FreeBV's own prompt and tool list and allows only admin-chosen models; conversations may hold only text, FreeBV tool calls and their text results; per-member allowance, daily limit, rate and concurrency limits, a whole-server monthly budget, account age and moderator blocks; the key is never returned, logged or sent anywhere but Anthropic | `tests/ai.rs` |
+| Farming AI rewards | submissions | rewards only on approval, capped per month, taken back when the device is taken down; every change in an append-only ledger | `tests/ai.rs` |
 | **Elevation of privilege** | roles | permissions are checked on the server for every request; nobody can invite into a role with permissions they lack; admin work needs a TOTP check in the last 12 hours | permission matrix, `tests/join.rs` |
 | Elevation via plugins | future | not yet: plugins are planned as WASM with declared permissions; servers will never be able to grant permissions | plugin plan |
 
@@ -52,6 +54,10 @@ encryption at rest (decided: TLS only).
 - The request limit keys on the socket address. Behind a reverse proxy every
   request comes from the proxy; limit there too until forwarded addresses are
   supported.
+- AI limits that need no database (turns per minute, turns at once) are kept
+  in memory and reset when the server restarts. The monthly budget is checked
+  before each turn, so turns already running can go slightly over it; set a
+  spending limit in the Anthropic Console as well.
 - Blocked files keep their bytes on disk until orphaned-file cleanup exists.
 - Sandboxing is weakest on Windows hosts (process limits only) and macOS.
 - No outside security review yet. It is planned before public mode is called
