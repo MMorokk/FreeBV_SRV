@@ -29,6 +29,9 @@ use std::time::Duration;
 
 pub use freebv_api as api;
 use freebv_api::admin::{AuditEntry, CreateUser, RoleUpdate, UpdateUser, UserSummary};
+use freebv_api::ai::{
+    AiAdmin, AiSettings, AiStatus, AiUserAction, LedgerEntry, SetAiKey, TurnReply, TurnRequest,
+};
 use freebv_api::auth::{
     DisableTwoFactor, LoginRequest, Me, PasswordCheck, Session, SetupRequest, TotpCode,
     TwoFactorSecret,
@@ -765,6 +768,59 @@ impl Client {
             q.push_str(&format!("&before={b}"));
         }
         self.get(&q)
+    }
+
+    // ---- server-shared AI ----
+
+    /// Whether the server offers AI help and what the caller has left.
+    pub fn ai_status(&self) -> Result<AiStatus> {
+        self.get("/ai")
+    }
+    /// One model call. Can take minutes; run it off the UI thread.
+    pub fn ai_turn(&self, req: &TurnRequest) -> Result<TurnReply> {
+        self.call(Method::POST, "/ai/turn", req)
+    }
+    /// Confirms the signed-in user is 18 or older.
+    pub fn ai_confirm_age(&self) -> Result<()> {
+        check(self.send(self.req(Method::POST, "/ai/confirm-age"))?).map(drop)
+    }
+    /// Credit changes: one's own (`None`), or anyone's with `ai.moderate`.
+    pub fn ai_ledger(&self, username: Option<&str>) -> Result<Vec<LedgerEntry>> {
+        let r = self.req(Method::GET, "/ai/ledger");
+        let r = match username {
+            Some(u) => r.query(&[("user", u)]),
+            None => r,
+        };
+        parse(self.send(r)?)
+    }
+    /// Blocks or unblocks someone from AI, or gives or takes credits.
+    pub fn ai_user(&self, username: &str, a: &AiUserAction) -> Result<()> {
+        check(
+            self.send(
+                self.req(Method::POST, &format!("/ai/users/{username}"))
+                    .json(a),
+            )?,
+        )
+        .map(drop)
+    }
+    /// AI settings, the masked key and this month's use. Needs `ai.admin`.
+    pub fn ai_admin(&self) -> Result<AiAdmin> {
+        self.get("/admin/ai")
+    }
+    pub fn set_ai_settings(&self, s: &AiSettings) -> Result<AiAdmin> {
+        self.call(Method::PUT, "/admin/ai", s)
+    }
+    /// Sets (or with `None` removes) the server's Anthropic API key. `code`
+    /// is a fresh authenticator code when two-factor sign-in is on.
+    pub fn set_ai_key(&self, key: Option<&str>, code: &str) -> Result<AiAdmin> {
+        self.call(
+            Method::PUT,
+            "/admin/ai/key",
+            &SetAiKey {
+                key: key.map(str::to_owned),
+                code: code.to_owned(),
+            },
+        )
     }
 }
 

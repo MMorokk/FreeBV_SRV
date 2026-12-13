@@ -107,6 +107,12 @@ pub mod builtin {
     pub const MANAGE_STORAGE: &str = "admin.storage";
     /// Read the audit log.
     pub const AUDIT: &str = "admin.audit";
+    /// Use server-shared AI help.
+    pub const AI_USE: &str = "ai.use";
+    /// Block people from AI and give or take their credits.
+    pub const AI_MODERATE: &str = "ai.moderate";
+    /// Change AI settings and the server's API key.
+    pub const AI_ADMIN: &str = "ai.admin";
 
     pub const ALL: &[&str] = &[
         READ,
@@ -124,6 +130,9 @@ pub mod builtin {
         MANAGE_SETTINGS,
         MANAGE_STORAGE,
         AUDIT,
+        AI_USE,
+        AI_MODERATE,
+        AI_ADMIN,
     ];
 }
 
@@ -167,8 +176,8 @@ pub fn default_roles() -> Vec<Role> {
             .collect(),
         builtin: true,
     };
-    let reader = [READ, SUBMIT, PRIVATE_NOTES];
-    let uploader = [READ, SUBMIT, PRIVATE_NOTES, UPLOAD, PRIVATE_FILES];
+    let reader = [READ, SUBMIT, PRIVATE_NOTES, AI_USE];
+    let uploader = [READ, SUBMIT, PRIVATE_NOTES, UPLOAD, PRIVATE_FILES, AI_USE];
     let moderator = [
         READ,
         SUBMIT,
@@ -179,6 +188,8 @@ pub fn default_roles() -> Vec<Role> {
         MODERATE,
         MODERATE_USERS,
         INVITE,
+        AI_USE,
+        AI_MODERATE,
     ];
     vec![
         role(roles::ADMIN, ALL),
@@ -207,6 +218,12 @@ mod tests {
         let reader = roles.iter().find(|r| r.name == "reader").unwrap();
         assert!(reader.allows(builtin::SUBMIT));
         assert!(!reader.allows(builtin::UPLOAD));
+        assert!(reader.allows(builtin::AI_USE));
+        assert!(!reader.allows(builtin::AI_MODERATE));
+        assert!(mods.allows(builtin::AI_MODERATE));
+        assert!(!mods.allows(builtin::AI_ADMIN));
+        let guest = roles.iter().find(|r| r.name == "guest").unwrap();
+        assert!(!guest.allows(builtin::AI_USE));
     }
 
     #[test]

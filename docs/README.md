@@ -18,6 +18,7 @@ Then:
 | [Storage](storage.md) | Local disk or an S3-compatible bucket |
 | [Backups and upgrades](backups.md) | What to back up, how to upgrade |
 | [Running a public server](public-server.md) | Submissions, review, moderators, sharing rewards |
+| [Shared AI help](ai.md) | Letting members use AI help on your key, credits and rewards |
 | [Server lists](server-lists.md) | Getting listed in the server browser, running your own list |
 | [Configuration reference](configuration.md) | The config file and admin settings |
 | [Design notes](design.md) | How files are stored and access is checked |

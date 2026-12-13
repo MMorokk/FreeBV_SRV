@@ -297,6 +297,57 @@ CREATE TABLE blocked_blobs (
     at         INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID;
 "#,
+    r#"
+-- Server-shared AI (see freebv_api::ai and crate::ai::store).
+-- One row per model call. text is kept only when the admin turns on
+-- store_conversations.
+CREATE TABLE ai_turns (
+    id             INTEGER PRIMARY KEY,
+    user_id        TEXT REFERENCES users(id) ON DELETE SET NULL,
+    at             INTEGER NOT NULL,
+    model          TEXT NOT NULL,
+    input          INTEGER NOT NULL,
+    output         INTEGER NOT NULL,
+    cache_read     INTEGER NOT NULL,
+    cache_write    INTEGER NOT NULL,
+    cost_micros    INTEGER NOT NULL,             -- US dollars x 1e6
+    credits        INTEGER NOT NULL,
+    from_allowance INTEGER NOT NULL,             -- the rest came from bonus credits
+    text           TEXT
+) STRICT;
+CREATE INDEX ai_turns_user ON ai_turns(user_id, at);
+CREATE INDEX ai_turns_at ON ai_turns(at);
+-- Append-only: every change to someone's bonus credits.
+CREATE TABLE ai_ledger (
+    id        INTEGER PRIMARY KEY,
+    user_id   TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    at        INTEGER NOT NULL,
+    amount    INTEGER NOT NULL,
+    kind      TEXT NOT NULL,
+    reference TEXT NOT NULL DEFAULT '',          -- submission id, or turn:<id>
+    reason    TEXT NOT NULL DEFAULT '',
+    actor     TEXT REFERENCES users(id) ON DELETE SET NULL
+) STRICT;
+CREATE INDEX ai_ledger_user ON ai_ledger(user_id, kind, at);
+CREATE INDEX ai_ledger_reference ON ai_ledger(reference);
+CREATE TRIGGER ai_ledger_no_update BEFORE UPDATE ON ai_ledger
+BEGIN SELECT RAISE(ABORT, 'ai_ledger is append-only'); END;
+CREATE TABLE ai_users (
+    user_id      TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    blocked      INTEGER NOT NULL DEFAULT 0,
+    block_reason TEXT NOT NULL DEFAULT '',
+    blocked_by   TEXT REFERENCES users(id) ON DELETE SET NULL,
+    adult_at     INTEGER
+) STRICT;
+-- Existing servers: give the built-in roles their new AI permissions,
+-- as a new server's defaults have them (admin gets all at every start).
+UPDATE roles SET permissions = json_insert(permissions, '$[#]', 'ai.use')
+ WHERE builtin = 1 AND name IN ('moderator', 'uploader', 'reader')
+   AND NOT EXISTS (SELECT 1 FROM json_each(roles.permissions) WHERE value = 'ai.use');
+UPDATE roles SET permissions = json_insert(permissions, '$[#]', 'ai.moderate')
+ WHERE builtin = 1 AND name = 'moderator'
+   AND NOT EXISTS (SELECT 1 FROM json_each(roles.permissions) WHERE value = 'ai.moderate');
+"#,
 ];
 
 /// SQL true when device `d` is shared with the user bound at `{u}`

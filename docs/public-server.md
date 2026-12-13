@@ -42,7 +42,7 @@ For each submission they can:
 
 | Action | What happens |
 | --- | --- |
-| Approve | A new device is published as public, owned by and credited to the sender. Additions to an existing device add new files, fill empty fields and add tags; nothing is removed. Notes and readings become the device's public notes. The sender gets the **bonus space per approved submission**. |
+| Approve | A new device is published as public, owned by and credited to the sender. Additions to an existing device add new files, fill empty fields and add tags; nothing is removed. Notes and readings become the device's public notes. The sender gets the **bonus space per approved submission**, and AI credits if [shared AI help](ai.md#rewards) is on. |
 | Ask for changes | Sent back with your message; the sender changes it and it comes back to the queue. |
 | Reject | Turned down with your reason; removed after **keep rejected submissions for** (30 days). |
 

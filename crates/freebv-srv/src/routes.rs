@@ -27,7 +27,7 @@ use crate::{setup, totp};
 // ---- public -------------------------------------------------------------
 
 pub async fn info(State(st): State<AppState>) -> AppResult<Json<ServerInfo>> {
-    let (s, needs_setup, stats) = st
+    let (s, needs_setup, stats, ai) = st
         .db
         .run(|c| {
             let s = db::settings(c)?;
@@ -40,7 +40,7 @@ pub async fn info(State(st): State<AppState>) -> AppResult<Json<ServerInfo>> {
             } else {
                 None
             };
-            Ok((s, db::user_count(c)? == 0, stats))
+            Ok((s, db::user_count(c)? == 0, stats, crate::ai::is_on(c)?))
         })
         .await?;
     Ok(Json(ServerInfo {
@@ -60,7 +60,11 @@ pub async fn info(State(st): State<AppState>) -> AppResult<Json<ServerInfo>> {
         } else {
             Vec::new()
         },
-        features: vec!["s3".to_owned(), "zstd".to_owned(), "submissions".to_owned()],
+        features: ["s3", "zstd", "submissions"]
+            .into_iter()
+            .chain(ai.then_some("ai"))
+            .map(str::to_owned)
+            .collect(),
         plugins: Vec::new(),
         stats,
     }))
@@ -234,7 +238,7 @@ pub async fn login(
 
 /// Checks a code against the user's secret, with replay protection and a
 /// per-user attempt limit.
-async fn check_totp(st: &AppState, user: &str, code: &str) -> AppResult<()> {
+pub(crate) async fn check_totp(st: &AppState, user: &str, code: &str) -> AppResult<()> {
     check_rate(&st.login_by_name, &format!("2fa:{user}"))?;
     let uid = user.to_owned();
     let code = code.to_owned();
