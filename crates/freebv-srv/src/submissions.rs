@@ -235,6 +235,10 @@ fn to_api(c: &Connection, r: SubRow) -> Result<Submission, DbError> {
         created: r.created,
         updated: r.updated,
         checks,
+        plugin_notes: crate::plugins::store::notes(c, &r.id)?
+            .into_iter()
+            .map(|(plugin, note)| freebv_api::submission::PluginNote { plugin, note })
+            .collect(),
     })
 }
 
@@ -278,6 +282,23 @@ pub async fn create(
     let trusted = u.row.trusted;
     let guest = u.row.role == freebv_api::perm::roles::GUEST;
     let sub_id = Id::new().to_string();
+    let notes = if st.plugins.handles("submission.review") {
+        let s = freebv_plugin_host::server::wit::Submission {
+            id: sub_id.clone(),
+            name: req.device.name.clone(),
+            submitter: me.name.clone(),
+            files: req.device.files.len() as u32,
+            records: req.records.len() as u32,
+            size: req.device.files.iter().map(|f| f.size).sum(),
+        };
+        let st2 = st.clone();
+        tokio::task::spawn_blocking(move || st2.plugins.review(&s))
+            .await
+            .map_err(|_| AppError::internal())?
+            .map_err(|why| AppError::new(ErrorCode::Forbidden, why))?
+    } else {
+        Vec::new()
+    };
     let saved = st
         .db
         .run(move |c| {
@@ -307,7 +328,10 @@ pub async fn create(
             )?;
             db::queue_extracts(&tx, &req.device.files)?;
             db::audit(&tx, Some(&me.id), "submission.create", &sub_id, &name)?;
-            if trusted {
+            for (plugin, note) in &notes {
+                crate::plugins::store::add_note(&tx, &sub_id, plugin, note)?;
+            }
+            if trusted && notes.is_empty() {
                 if let Err(e) =
                     approve_in(&tx, &sub_id, &me, "published directly (trusted)", &bodies)?
                 {

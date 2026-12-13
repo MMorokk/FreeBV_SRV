@@ -21,6 +21,7 @@ pub mod join;
 pub mod lan;
 pub mod moderation;
 pub mod perm;
+pub mod plugin;
 pub mod search;
 pub mod server_list;
 pub mod settings;

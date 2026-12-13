@@ -17,6 +17,7 @@ pub mod jobs;
 pub mod join;
 pub mod lan;
 pub mod moderation;
+pub mod plugins;
 pub mod routes;
 pub mod sandbox;
 pub mod search;

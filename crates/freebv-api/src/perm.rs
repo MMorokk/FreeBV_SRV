@@ -113,6 +113,8 @@ pub mod builtin {
     pub const AI_MODERATE: &str = "ai.moderate";
     /// Change AI settings and the server's API key.
     pub const AI_ADMIN: &str = "ai.admin";
+    /// Install, update, configure and remove plugins.
+    pub const MANAGE_PLUGINS: &str = "admin.plugins";
 
     pub const ALL: &[&str] = &[
         READ,
@@ -133,6 +135,7 @@ pub mod builtin {
         AI_USE,
         AI_MODERATE,
         AI_ADMIN,
+        MANAGE_PLUGINS,
     ];
 }
 

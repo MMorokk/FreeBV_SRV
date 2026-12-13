@@ -128,6 +128,18 @@ pub struct Submission {
     /// What the automatic checks found, per file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<FileCheck>,
+    /// Notes server plugins left when it was sent. A submission with notes
+    /// always waits for a person, even from a trusted sender.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugin_notes: Vec<PluginNote>,
+}
+
+/// A server plugin's note on a submission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginNote {
+    /// Plugin id.
+    pub plugin: String,
+    pub note: String,
 }
 
 /// The sandboxed parser's verdict on one submitted file.

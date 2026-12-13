@@ -46,6 +46,7 @@ use freebv_api::join::{
 };
 use freebv_api::moderation::{BlockRequest, Blocked, BlockedFile};
 use freebv_api::perm::Role;
+use freebv_api::plugin::{PluginInfo, PluginLogLine, PluginUpdate, PluginUpload, MAX_PACKAGE};
 use freebv_api::search::{SearchQuery, SearchResults};
 use freebv_api::settings::Settings;
 use freebv_api::storage::{StorageMove, StorageStatus, StorageTarget};
@@ -810,6 +811,60 @@ impl Client {
     pub fn set_ai_settings(&self, s: &AiSettings) -> Result<AiAdmin> {
         self.call(Method::PUT, "/admin/ai", s)
     }
+    // ---- plugins ----
+
+    /// Installed plugins. Needs `admin.plugins`.
+    pub fn plugins(&self) -> Result<Vec<PluginInfo>> {
+        self.get("/admin/plugins")
+    }
+    /// Installs or updates a plugin from a signed `.fbvp` package.
+    pub fn install_plugin(&self, package: Vec<u8>, opts: &PluginUpload) -> Result<PluginInfo> {
+        if package.len() > MAX_PACKAGE {
+            return Err(ClientError::TooLarge(MAX_PACKAGE as u64));
+        }
+        parse(
+            self.send(
+                self.req(Method::POST, "/admin/plugins")
+                    .query(opts)
+                    .header("content-type", "application/octet-stream")
+                    .timeout(Duration::from_secs(120))
+                    .body(package),
+            )?,
+        )
+    }
+    pub fn update_plugin(&self, id: &str, u: &PluginUpdate) -> Result<PluginInfo> {
+        self.call(Method::PATCH, &format!("/admin/plugins/{id}"), u)
+    }
+    pub fn remove_plugin(&self, id: &str) -> Result<()> {
+        check(self.send(self.req(Method::DELETE, &format!("/admin/plugins/{id}")))?).map(drop)
+    }
+    pub fn plugin_log(&self, id: &str) -> Result<Vec<PluginLogLine>> {
+        self.get(&format!("/admin/plugins/{id}/log"))
+    }
+    /// Downloads an app plugin's package and checks it against `sha256`
+    /// (hex, from the server info).
+    pub fn plugin_package(&self, id: &str, sha256: &str) -> Result<Vec<u8>> {
+        use sha2::Digest;
+        let res = check(self.send(self.req(Method::GET, &format!("/plugins/{id}/package")))?)?;
+        let mut body = Vec::new();
+        res.take(MAX_PACKAGE as u64 + 1)
+            .read_to_end(&mut body)
+            .map_err(|e| ClientError::Protocol(e.to_string()))?;
+        if body.len() > MAX_PACKAGE {
+            return Err(ClientError::TooLarge(MAX_PACKAGE as u64));
+        }
+        let got: String = sha2::Sha256::digest(&body)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if !got.eq_ignore_ascii_case(sha256) {
+            return Err(ClientError::Protocol(
+                "the plugin package does not match the server's list".into(),
+            ));
+        }
+        Ok(body)
+    }
+
     /// Sets (or with `None` removes) the server's Anthropic API key. `code`
     /// is a fresh authenticator code when two-factor sign-in is on.
     pub fn set_ai_key(&self, key: Option<&str>, code: &str) -> Result<AiAdmin> {

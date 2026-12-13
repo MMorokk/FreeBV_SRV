@@ -348,6 +348,36 @@ UPDATE roles SET permissions = json_insert(permissions, '$[#]', 'ai.moderate')
  WHERE builtin = 1 AND name = 'moderator'
    AND NOT EXISTS (SELECT 1 FROM json_each(roles.permissions) WHERE value = 'ai.moderate');
 "#,
+    r#"
+-- Plugins: signed .fbvp packages. Server plugins run on hooks; app plugins
+-- are offered to (or required of) members.
+CREATE TABLE plugins (
+    id           TEXT PRIMARY KEY,
+    kind         TEXT NOT NULL,
+    manifest     TEXT NOT NULL,             -- plugin.toml as signed
+    package      BLOB NOT NULL,             -- the .fbvp
+    sha256       TEXT NOT NULL,
+    key          TEXT NOT NULL,             -- minisign public key, pinned
+    granted      TEXT NOT NULL DEFAULT '[]',-- JSON array (server plugins)
+    required     INTEGER NOT NULL DEFAULT 0,
+    enabled      INTEGER NOT NULL DEFAULT 1,
+    installed_at INTEGER NOT NULL,
+    updated_at   INTEGER NOT NULL
+) STRICT;
+CREATE TABLE plugin_kv (
+    plugin TEXT NOT NULL REFERENCES plugins(id) ON DELETE CASCADE,
+    key    TEXT NOT NULL,
+    value  BLOB NOT NULL,
+    PRIMARY KEY (plugin, key)
+) STRICT;
+-- What server plugins said about a submission when it was sent.
+CREATE TABLE submission_plugin_notes (
+    submission_id TEXT NOT NULL REFERENCES submissions(id) ON DELETE CASCADE,
+    plugin        TEXT NOT NULL,
+    note          TEXT NOT NULL,
+    PRIMARY KEY (submission_id, plugin)
+) STRICT;
+"#,
 ];
 
 /// SQL true when device `d` is shared with the user bound at `{u}`
