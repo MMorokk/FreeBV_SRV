@@ -127,6 +127,18 @@ pub struct Verified {
     file: NamedTempFile,
 }
 
+impl Verified {
+    /// The first `n` bytes of the file (for upload checks).
+    pub fn head(&self, n: usize) -> std::io::Result<Vec<u8>> {
+        use std::io::Read;
+        let mut buf = Vec::with_capacity(n.min(self.size as usize));
+        std::fs::File::open(self.file.path())?
+            .take(n as u64)
+            .read_to_end(&mut buf)?;
+        Ok(buf)
+    }
+}
+
 /// The blob store.
 ///
 /// While files are being moved to a new place, every write and delete also

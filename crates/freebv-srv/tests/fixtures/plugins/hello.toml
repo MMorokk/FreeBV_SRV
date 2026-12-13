@@ -1,0 +1,19 @@
+id = "hello"
+name = "Hello board"
+version = "0.1.0"
+publisher = "FreeBV examples"
+licence = "MIT OR Apache-2.0"
+source = "https://github.com/MMorokk/FreeBV"
+description = "Lists the board's parts, counts them, and rings the pins of the selected net."
+kind = "viewer"
+api = "0.1"
+wasm = "hello.wasm"
+permissions = [
+    "board.read",
+    "board.annotate",
+    "view.navigate",
+    "ui.panel",
+    "ui.command",
+    "file.plugin-dir",
+    "clipboard.write",
+]

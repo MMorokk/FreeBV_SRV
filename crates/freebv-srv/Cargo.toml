@@ -12,6 +12,7 @@ authors.workspace = true
 freebv-api.workspace = true
 freebv-formats.workspace = true
 freebv-ai.workspace = true
+freebv-plugin-host.workspace = true
 pdf-extract = "0.12"
 tantivy = { version = "0.27", default-features = false, features = ["mmap"] }
 argon2 = "0.5"

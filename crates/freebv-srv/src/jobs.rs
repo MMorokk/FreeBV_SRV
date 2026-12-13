@@ -113,7 +113,7 @@ pub async fn index_pending(st: &crate::app::AppState, batch: usize) -> Result<us
                 if let Some(r) = &row {
                     for f in &r.device.files {
                         if let Some(s) = db::extract_summary(c, &f.blob)? {
-                            files.push((f.kind, s));
+                            files.push((f.kind, s, f.blob));
                         }
                     }
                 }
@@ -127,8 +127,14 @@ pub async fn index_pending(st: &crate::app::AppState, batch: usize) -> Result<us
     }
     let ids: Vec<String> = rows.iter().map(|(id, _, _, _)| id.clone()).collect();
     let search = st.search.clone();
+    let st2 = st.clone();
     let res = tokio::task::spawn_blocking(move || {
         for (id, row, groups, files) in &rows {
+            let files: Vec<_> = files
+                .iter()
+                .map(|(kind, s, blob)| (*kind, with_plugin_terms(&st2, s, blob)))
+                .collect();
+            let files = &files;
             match row {
                 Some(r) => search.put(
                     &r.device,
@@ -193,4 +199,39 @@ pub async fn indexer(st: crate::app::AppState) {
             }
         }
     }
+}
+
+/// Adds the words server plugins give for a file (`search.index`) to its
+/// text.
+fn with_plugin_terms(
+    st: &crate::app::AppState,
+    s: &crate::extract::Summary,
+    blob: &freebv_api::BlobHash,
+) -> crate::extract::Summary {
+    let mut s = s.clone();
+    if !st.plugins.handles("search.index") {
+        return s;
+    }
+    // Names only, capped: plugins see what search already holds.
+    let mut text = String::new();
+    for w in s.parts.iter().chain(&s.values).chain(&s.nets) {
+        if text.len() + w.len() + 1 > 256 << 10 {
+            break;
+        }
+        text.push_str(w);
+        text.push(' ');
+    }
+    let item = freebv_plugin_host::server::wit::IndexItem {
+        hash: blob.to_string(),
+        format: s.format.clone(),
+        text,
+    };
+    let terms = st.plugins.index_terms(&item);
+    if !terms.is_empty() {
+        if !s.text.is_empty() {
+            s.text.push(' ');
+        }
+        s.text.push_str(&terms.join(" "));
+    }
+    s
 }

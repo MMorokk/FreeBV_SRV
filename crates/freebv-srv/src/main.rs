@@ -162,6 +162,10 @@ async fn serve(cfg: Config) -> Res {
         storage_cfg,
         chosen_in_app,
     );
+    {
+        let st = state.clone();
+        tokio::task::spawn_blocking(move || st.load_plugins()).await?;
+    }
     tokio::spawn(compressor(state.clone()));
     match std::env::current_exe() {
         Ok(exe) => state.set_extractor(Some(exe)),

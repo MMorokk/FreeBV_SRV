@@ -32,8 +32,8 @@ pub struct ServerInfo {
     /// apps and future plugins detect what they can use.
     #[serde(default)]
     pub features: Vec<String>,
-    /// Plugins this server offers or requires. Always empty until the plugin
-    /// system lands; present now so older apps already accept the field.
+    /// Plugins this server runs, offers or requires. App plugins download
+    /// from `GET /plugins/{id}/package`.
     #[serde(default)]
     pub plugins: Vec<PluginRef>,
     /// Counts shown in the server browser; only public servers give them.
@@ -56,8 +56,25 @@ pub struct ServerStats {
 pub struct PluginRef {
     pub id: String,
     pub version: String,
-    /// BLAKE3 of the plugin package.
+    /// SHA-256 of the `.fbvp` package, hex. The app checks the download
+    /// against it.
     pub hash: String,
+    /// Members must install it to use this server.
     #[serde(default)]
     pub required: bool,
+    #[serde(default)]
+    pub name: String,
+    /// `viewer`, `format` or `server` (runs on the server; shown so people
+    /// know what sees their uploads).
+    #[serde(default)]
+    pub kind: String,
+    /// Signing key (minisign, base64).
+    #[serde(default)]
+    pub key: String,
+    /// Where its source is.
+    #[serde(default)]
+    pub source: String,
+    /// What it asks for (app plugins) or was granted (server plugins).
+    #[serde(default)]
+    pub permissions: Vec<String>,
 }

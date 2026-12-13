@@ -61,6 +61,8 @@ pub struct Inner {
     request_limit: std::sync::RwLock<Option<Arc<DefaultKeyedRateLimiter<IpAddr>>>>,
     /// Server-shared AI: per-member limits and where model calls go.
     pub ai: crate::ai::AiState,
+    /// Server plugins that are running. Loaded by [`AppState::load_plugins`].
+    pub plugins: crate::plugins::Plugins,
 }
 
 impl std::ops::Deref for AppState {
@@ -129,6 +131,7 @@ impl AppState {
             extractor: std::sync::Mutex::new(None),
             request_limit: std::sync::RwLock::new(None),
             ai: crate::ai::AiState::default(),
+            plugins: crate::plugins::Plugins::default(),
         }));
         st.set_request_limit(rpm);
         st
@@ -150,6 +153,11 @@ impl AppState {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Loads the enabled server plugins (compiles them: blocking).
+    pub fn load_plugins(&self) {
+        self.plugins.reload(&self.db);
     }
 
     /// Sets the program run as the sandboxed parser.
@@ -426,6 +434,15 @@ pub fn router(state: AppState) -> Router {
             get(crate::ai::get_admin).put(crate::ai::put_settings),
         )
         .route("/admin/ai/key", put(crate::ai::put_key))
+        .route(
+            "/admin/plugins/{id}",
+            patch(crate::plugins::routes::update).delete(crate::plugins::routes::remove),
+        )
+        .route("/admin/plugins/{id}/log", get(crate::plugins::routes::log))
+        .route(
+            "/plugins/{id}/package",
+            get(crate::plugins::routes::package),
+        )
         .route("/admin/storage", get(storage_move::status))
         .route("/admin/storage/test", post(storage_move::test))
         .route("/admin/storage/move", post(storage_move::start))
@@ -443,13 +460,27 @@ pub fn router(state: AppState) -> Router {
             StatusCode::GATEWAY_TIMEOUT,
             Duration::from_secs(300),
         ));
+    // Plugin packages are uploaded whole.
+    let plugins = Router::new()
+        .route(
+            "/admin/plugins",
+            get(crate::plugins::routes::list).post(crate::plugins::routes::install),
+        )
+        .layer(DefaultBodyLimit::max(freebv_api::plugin::MAX_PACKAGE))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(120),
+        ));
     // Blob transfers stream for as long as they need and enforce their own
     // size limit from the server settings.
     let blobs = Router::new()
         .route("/blobs/{hash}", put(routes::put_blob).get(routes::get_blob))
         .layer(DefaultBodyLimit::disable());
     Router::new()
-        .nest(freebv_api::API_PREFIX, api.merge(ai).merge(blobs))
+        .nest(
+            freebv_api::API_PREFIX,
+            api.merge(ai).merge(plugins).merge(blobs),
+        )
         .fallback(|| async { AppError::not_found() })
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

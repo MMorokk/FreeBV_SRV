@@ -21,6 +21,8 @@ freebv-formats = { git = "https://github.com/MMorokk/FreeBV", rev = "b55a84fb725
 # AI help's system prompt, tool list and Anthropic request/reply format,
 # so server-shared AI builds the same requests as the app.
 freebv-ai = { git = "https://github.com/MMorokk/FreeBV", rev = "39e3142a715ffe67bd3c16e8c12774823c7f5748", version = "0.1.0-alpha.10" }
+# Runs server plugins (WASM components) with permission-checked host calls.
+freebv-plugin-host = { git = "https://github.com/MMorokk/FreeBV", rev = "ab4efb4b77f13b3ba61d37c8a921d05f297b4793", version = "0.1.0-alpha.10" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -37,3 +39,5 @@ unwrap_used = "warn"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+

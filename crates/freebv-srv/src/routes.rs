@@ -27,7 +27,7 @@ use crate::{setup, totp};
 // ---- public -------------------------------------------------------------
 
 pub async fn info(State(st): State<AppState>) -> AppResult<Json<ServerInfo>> {
-    let (s, needs_setup, stats, ai) = st
+    let (s, needs_setup, stats, ai, plugins) = st
         .db
         .run(|c| {
             let s = db::settings(c)?;
@@ -40,7 +40,13 @@ pub async fn info(State(st): State<AppState>) -> AppResult<Json<ServerInfo>> {
             } else {
                 None
             };
-            Ok((s, db::user_count(c)? == 0, stats, crate::ai::is_on(c)?))
+            Ok((
+                s,
+                db::user_count(c)? == 0,
+                stats,
+                crate::ai::is_on(c)?,
+                crate::plugins::routes::refs(c)?,
+            ))
         })
         .await?;
     Ok(Json(ServerInfo {
@@ -65,7 +71,7 @@ pub async fn info(State(st): State<AppState>) -> AppResult<Json<ServerInfo>> {
             .chain(ai.then_some("ai"))
             .map(str::to_owned)
             .collect(),
-        plugins: Vec::new(),
+        plugins,
         stats,
     }))
 }
@@ -549,6 +555,29 @@ pub async fn put_blob(
     let size = verified.size;
     if limited && used.saturating_add(size) > quota {
         return Err(AppError::new(ErrorCode::QuotaExceeded, full));
+    }
+    if st.plugins.handles("upload.validate") {
+        let visibility = if staged {
+            "staged"
+        } else if q.private {
+            "private"
+        } else {
+            "public"
+        };
+        let upload = freebv_plugin_host::server::wit::Upload {
+            hash: hash.to_string(),
+            size,
+            visibility: visibility.into(),
+            role: u.row.role.clone(),
+            head: verified
+                .head(freebv_plugin_host::server::UPLOAD_HEAD)
+                .map_err(|_| AppError::internal())?,
+        };
+        let st2 = st.clone();
+        tokio::task::spawn_blocking(move || st2.plugins.validate_upload(&upload))
+            .await
+            .map_err(|_| AppError::internal())?
+            .map_err(|why| AppError::new(ErrorCode::Forbidden, why))?;
     }
     // Checked again under the lock: the cleanup may have removed an unused
     // copy since the first look.

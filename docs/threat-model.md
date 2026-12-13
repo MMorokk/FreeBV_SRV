@@ -47,7 +47,8 @@ encryption at rest (decided: TLS only).
 | Misuse of the server's AI key | `/ai/turn` | the server adds FreeBV's own prompt and tool list and allows only admin-chosen models; conversations may hold only text, FreeBV tool calls and their text results; per-member allowance, daily limit, rate and concurrency limits, a whole-server monthly budget, account age and moderator blocks; the key is never returned, logged or sent anywhere but Anthropic | `tests/ai.rs` |
 | Farming AI rewards | submissions | rewards only on approval, capped per month, taken back when the device is taken down; every change in an append-only ledger | `tests/ai.rs` |
 | **Elevation of privilege** | roles | permissions are checked on the server for every request; nobody can invite into a role with permissions they lack; admin work needs a TOTP check in the last 12 hours | permission matrix, `tests/join.rs` |
-| Elevation via plugins | future | not yet: plugins are planned as WASM with declared permissions; servers will never be able to grant permissions | plugin plan |
+| Elevation via server plugins | hooks | only admins (`admin.plugins` plus a recent TOTP check) install signed `.fbvp` packages; the signing key is pinned, older versions and same-version swaps are refused; plugins run as WASM with no WASI, no network and no files, see one item per call and only through permissions the admin granted; 64 MiB / 2 s per call; a failing upload check refuses the file, three failures in a row stop the plugin | `tests/plugins.rs`, FreeBV `freebv-plugin-host` tests |
+| Servers pushing app plugins | `/info`, `/plugins/{id}/package` | a server only lists plugins and serves packages; the app checks the hash and signature and always shows its own consent screen; required plugins must have public source; a server can never grant permissions | `tests/plugins.rs` |
 
 ## Known gaps
 

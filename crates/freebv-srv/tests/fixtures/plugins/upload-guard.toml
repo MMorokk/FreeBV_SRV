@@ -1,0 +1,11 @@
+id = "upload-guard"
+name = "Upload guard"
+version = "0.1.0"
+publisher = "FreeBV examples"
+licence = "MIT OR Apache-2.0"
+source = "https://github.com/MMorokk/FreeBV"
+description = "Example server plugin: refuses executables, notes file-only submissions, adds a search word, and counts what it saw."
+kind = "server"
+api = "0.1"
+wasm = "upload_guard.wasm"
+permissions = ["server.kv", "upload.read", "submission.read", "search.read"]
