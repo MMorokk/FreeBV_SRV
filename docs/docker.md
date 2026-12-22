@@ -32,8 +32,9 @@ docker compose logs freebv
 
 ## Image tags
 
-`latest` (newest stable), `1.2` (newest 1.2.x), `1.2.0` (exact), `edge`
-(newest build, including pre-releases). Images are built for amd64 and arm64,
+`latest` (newest release; alphas for now, until there is a stable version),
+`1.2` (newest 1.2.x), `1.2.0` (exact), `edge` (newest build, maybe not
+released). Images are built for amd64 and arm64,
 signed with cosign and come with an SBOM:
 
 ```sh

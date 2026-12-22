@@ -5,9 +5,10 @@ board you work on in one place, open it from inside
 [FreeBV](https://github.com/MMorokk/FreeBV) on any bench, and share it with
 your shop or with everyone.
 
-> **Status: early alpha.** The server runs and is tested, but the FreeBV app
-> panels that use it (Servers, Admin) are still being built. Watch this repo
-> or the FreeBV releases to know when you can connect.
+> **Status: early alpha.** The server works with current
+> [FreeBV releases](https://github.com/MMorokk/FreeBV/releases). Things may
+> still change between versions, so keep [backups](docs/backups.md) and
+> update when a new version comes out.
 
 ## Run it in one minute
 
