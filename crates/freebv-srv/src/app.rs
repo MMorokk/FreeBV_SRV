@@ -173,6 +173,19 @@ impl AppState {
     }
 }
 
+/// What rate limits count by: an IPv4 address, or an IPv6 network (/64),
+/// since one client can use any address in its network.
+pub fn client_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => {
+            let mut s = v6.segments();
+            s[4..].fill(0);
+            IpAddr::V6(s.into())
+        }
+        v4 => v4,
+    }
+}
+
 /// The client's address, or 0.0.0.0 when there is no socket (tests).
 #[derive(Debug, Clone, Copy)]
 pub struct ClientIp(pub IpAddr);
@@ -199,6 +212,11 @@ pub struct User {
     pub mfa_at: Option<i64>,
 }
 
+/// Rights to run the server itself, as opposed to using or moderating it.
+pub fn is_admin_right(perm: &str) -> bool {
+    perm.starts_with("admin.") || perm == freebv_api::perm::builtin::AI_ADMIN
+}
+
 /// How long a two-factor check covers admin work.
 pub const ADMIN_MFA_SECS: i64 = 12 * 3600;
 
@@ -217,6 +235,17 @@ impl User {
         } else {
             Err(AppError::forbidden())
         }
+    }
+
+    /// The caller holds every admin right `role` has. Someone with only
+    /// part of the admin work must not hand themselves the rest, by giving
+    /// out such a role or by taking over an account that has it.
+    pub fn covers_admin_rights(&self, role: &Role) -> bool {
+        role.permissions
+            .iter()
+            .map(|p| p.as_str())
+            .filter(|p| is_admin_right(p))
+            .all(|p| self.can(p))
     }
 
     /// For admin work: the permission, plus a two-factor check in the last
@@ -326,7 +355,7 @@ async fn limit_requests(
     use axum::response::IntoResponse;
     if !ip.is_unspecified() {
         if let Some(l) = st.request_limiter() {
-            if l.check_key(&ip).is_err() {
+            if l.check_key(&client_key(ip)).is_err() {
                 return AppError::new(ErrorCode::RateLimited, "too many requests; slow down")
                     .into_response();
             }

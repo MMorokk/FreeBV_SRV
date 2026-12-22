@@ -616,3 +616,44 @@ async fn guests_submit_when_the_server_allows() {
         StatusCode::UNAUTHORIZED
     );
 }
+
+#[tokio::test]
+async fn a_review_only_counts_for_the_version_that_was_read() {
+    let s = setup().await;
+    stage_ok(&s.t, &s.ana, BOARD).await;
+    stage_ok(&s.t, &s.ana, PDF).await;
+    let read = submit_ok(&s.t, &s.ana, &request(vec![])).await;
+    let mut other = request(vec![]);
+    other.device.name = "Something else entirely".into();
+    let r =
+        s.t.call(
+            Method::PUT,
+            &format!("/submissions/{}", read.id),
+            Some(&s.ana),
+            Some(serde_json::to_value(&other).unwrap()),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+    let now: Submission = serde_json::from_slice(&r.body).unwrap();
+
+    let approve = |seen: i64| json!({"action": "approve", "updated": seen});
+    let path = format!("/submissions/{}/review", read.id);
+    let r =
+        s.t.call(
+            Method::POST,
+            &path,
+            Some(&s.moder),
+            Some(approve(read.updated)),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{:?}", r.json());
+    let r =
+        s.t.call(
+            Method::POST,
+            &path,
+            Some(&s.moder),
+            Some(approve(now.updated)),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+}

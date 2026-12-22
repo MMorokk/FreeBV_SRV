@@ -408,6 +408,10 @@ fn configure(c: &mut Connection) -> rusqlite::Result<()> {
 impl Db {
     /// Opens (or creates) the database file and brings its schema up to date.
     pub fn open(path: &Path) -> Result<Self, DbError> {
+        // It holds password hashes and keys. SQLite gives its -wal and
+        // -shm files the same mode.
+        crate::config::keep_private(path)
+            .map_err(|e| DbError::Corrupt(format!("{}: {e}", path.display())))?;
         Self::from_manager(SqliteConnectionManager::file(path), 8)
     }
 
@@ -874,6 +878,38 @@ pub fn device(c: &Connection, id: &str) -> Result<Option<DeviceRow>, DbError> {
 }
 
 /// Adds or replaces a device and its file list.
+/// [`put_device`], unless it would take the owner past the space for
+/// private files. Returns false, with nothing saved, if so.
+pub fn put_device_if_space(
+    c: &mut Connection,
+    d: &freebv_api::device::Device,
+    visibility: freebv_api::device::Visibility,
+    owner: Option<&str>,
+) -> Result<bool, DbError> {
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let Some(owner) = owner else {
+        put_device_in(&tx, d, visibility, None)?;
+        tx.commit()?;
+        return Ok(true);
+    };
+    let before = private_files_used(&tx, owner)?;
+    put_device_in(&tx, d, visibility, Some(owner))?;
+    let after = private_files_used(&tx, owner)?;
+    if after > before {
+        if let Some(u) = user_by_id(&tx, owner)? {
+            let quota = u
+                .private_files_quota
+                .unwrap_or(settings(&tx)?.private_files_quota)
+                .saturating_add(u.bonus_bytes);
+            if after > quota {
+                return Ok(false);
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
 pub fn put_device(
     c: &mut Connection,
     d: &freebv_api::device::Device,
@@ -975,11 +1011,17 @@ pub fn list_devices(
     rows.into_iter().map(parse_device).collect()
 }
 
-/// Bytes of private files a user holds (original sizes).
+/// Bytes of private files a user holds (original sizes): private uploads,
+/// and files of their private devices that are not public anyway.
 pub fn private_files_used(c: &Connection, user: &str) -> Result<u64, DbError> {
     let n: i64 = c.query_row(
-        "SELECT COALESCE(SUM(b.size), 0) FROM blob_refs r JOIN blobs b ON b.hash = r.hash
-         WHERE r.user_id = ?1 AND r.private = 1",
+        "SELECT COALESCE(SUM(b.size), 0) FROM blobs b WHERE b.hash IN (
+             SELECT r.hash FROM blob_refs r WHERE r.user_id = ?1 AND r.private = 1
+             UNION
+             SELECT f.hash FROM devices d JOIN device_files f ON f.device_id = d.id
+             WHERE d.owner = ?1 AND d.visibility = 'private' AND NOT EXISTS (
+                 SELECT 1 FROM device_files g JOIN devices e ON e.id = g.device_id
+                 WHERE g.hash = f.hash AND e.visibility = 'public'))",
         [user],
         |r| r.get(0),
     )?;
@@ -1452,12 +1494,14 @@ pub fn set_totp(
     Ok(())
 }
 
-pub fn set_totp_step(c: &Connection, user: &str, step: u64) -> Result<(), DbError> {
-    c.execute(
-        "UPDATE users SET totp_last_step = ?2 WHERE id = ?1",
+/// Marks a code's time step as used. Returns false if that or a later one
+/// was used already, also when two requests send the same code at once.
+pub fn use_totp_step(c: &Connection, user: &str, step: u64) -> Result<bool, DbError> {
+    let n = c.execute(
+        "UPDATE users SET totp_last_step = ?2 WHERE id = ?1 AND totp_last_step < ?2",
         params![user, step as i64],
     )?;
-    Ok(())
+    Ok(n == 1)
 }
 
 pub fn set_session_mfa(c: &Connection, token_hash: &[u8; 32]) -> Result<(), DbError> {
@@ -1598,10 +1642,26 @@ pub fn set_extract(
 }
 
 /// The summary of a file that has been read.
+/// `left` is how many more bytes of summaries the caller wants to read;
+/// one that doesn't fit is skipped, so a device with many large files
+/// can't tie up a search or fill the memory.
 pub fn extract_summary(
     c: &Connection,
     hash: &BlobHash,
+    left: &mut usize,
 ) -> Result<Option<crate::extract::Summary>, DbError> {
+    let size: Option<i64> = c
+        .query_row(
+            "SELECT octet_length(summary) FROM extracts WHERE hash = ?1 AND state = 'done'",
+            [hash.as_bytes().as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    match size.and_then(|n| left.checked_sub(n.max(0) as usize)) {
+        Some(rest) => *left = rest,
+        None => return Ok(None),
+    }
     let j: Option<Option<String>> = c
         .query_row(
             "SELECT summary FROM extracts WHERE hash = ?1 AND state = 'done'",

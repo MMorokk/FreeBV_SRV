@@ -13,7 +13,7 @@ use freebv_api::settings::JoinMode;
 use freebv_api::ErrorCode;
 use serde::Deserialize;
 
-use crate::app::{check_rate, AppState, ClientIp, User};
+use crate::app::{check_rate, client_key, is_admin_right, AppState, ClientIp, User};
 use crate::auth::{new_id, new_token, token_hash};
 use crate::db::{self, JoinRow, UserRow};
 use crate::error::{AppError, AppResult};
@@ -41,6 +41,23 @@ pub async fn create_invite(
     }
     if req.note.chars().count() > 200 {
         return Err(AppError::bad("the note is at most 200 characters"));
+    }
+    // An invite with admin rights is as good as an admin account, so making
+    // one is admin work.
+    let wanted = req.role.clone();
+    let grants_admin = st
+        .db
+        .run(move |c| {
+            let name = match wanted {
+                Some(r) => r,
+                None => db::settings(c)?.default_role,
+            };
+            Ok(db::role(c, &name)?
+                .is_some_and(|r| r.permissions.iter().any(|p| is_admin_right(p.as_str()))))
+        })
+        .await?;
+    if grants_admin {
+        u.require_admin(&st, builtin::INVITE).await?;
     }
     let token = new_token();
     let th = token_hash(&token);
@@ -127,6 +144,19 @@ pub async fn delete_invite(
         .await?
 }
 
+/// The invite's maker is still active, may still invite, and still holds
+/// everything the invite gives.
+fn inviter_still_may(c: &rusqlite::Connection, inv: &Invite) -> Result<bool, db::DbError> {
+    let Some(maker) = db::user_by_id(c, &inv.created_by)?.filter(|u| !u.suspended) else {
+        return Ok(false);
+    };
+    let (Some(theirs), Some(given)) = (db::role(c, &maker.role)?, db::role(c, &inv.role)?) else {
+        return Ok(false);
+    };
+    Ok(theirs.allows(builtin::INVITE)
+        && given.permissions.iter().all(|p| theirs.allows(p.as_str())))
+}
+
 enum Outcome {
     Account(UserRow),
     Pending(String),
@@ -137,7 +167,7 @@ pub async fn signup(
     ClientIp(ip): ClientIp,
     Json(req): Json<SignupRequest>,
 ) -> AppResult<(StatusCode, Json<SignupResult>)> {
-    check_rate(&st.login_by_ip, &ip)?;
+    check_rate(&st.login_by_ip, &client_key(ip))?;
     if !valid_username(&req.username) {
         return Err(AppError::bad("usernames are 3 to 32 of a-z, 0-9, _ - ."));
     }
@@ -174,6 +204,10 @@ pub async fn signup(
                 Some(tok) => {
                     let inv = db::invite_by_token(&tx, &token_hash(tok))?
                         .filter(|i| i.expires > now && i.uses_left > 0);
+                    let inv = match inv {
+                        Some(i) if inviter_still_may(&tx, &i)? => Some(i),
+                        _ => None,
+                    };
                     let Some(inv) = inv else {
                         return Ok(Err(AppError::new(
                             ErrorCode::Forbidden,
@@ -267,7 +301,7 @@ pub async fn join_status(
     ClientIp(ip): ClientIp,
     Json(req): Json<JoinStatusRequest>,
 ) -> AppResult<Json<JoinStatus>> {
-    check_rate(&st.login_by_ip, &ip)?;
+    check_rate(&st.login_by_ip, &client_key(ip))?;
     let h = token_hash(&req.check_token);
     let j = st
         .db
@@ -382,7 +416,7 @@ pub async fn guest(
     State(st): State<AppState>,
     ClientIp(ip): ClientIp,
 ) -> AppResult<(StatusCode, Json<freebv_api::auth::Session>)> {
-    check_rate(&st.login_by_ip, &ip)?;
+    check_rate(&st.login_by_ip, &client_key(ip))?;
     let ip_s = ip.to_string();
     let row = st
         .db

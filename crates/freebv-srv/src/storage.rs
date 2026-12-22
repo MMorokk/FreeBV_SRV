@@ -15,6 +15,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use bytes::Bytes;
 use freebv_api::blob::Encoding;
@@ -236,6 +237,26 @@ pub fn key(hash: &BlobHash, enc: Encoding) -> ObjPath {
     ObjPath::from(format!("blobs/{}/{}/{h}{ext}", &h[..2], &h[2..4]))
 }
 
+/// How long an upload may go without sending anything.
+const BODY_IDLE: Duration = Duration::from_secs(60);
+
+/// `body`, ending in an error once nothing arrives for `idle`.
+pub fn no_stalls<S, E>(body: S, idle: Duration) -> impl Stream<Item = Result<Bytes, String>>
+where
+    S: Stream<Item = Result<Bytes, E>> + Unpin,
+    E: fmt::Display,
+{
+    futures::stream::unfold(Some(body), move |body| async move {
+        let mut body = body?;
+        match tokio::time::timeout(idle, body.next()).await {
+            Ok(None) => None,
+            Ok(Some(Ok(b))) => Some((Ok(b), Some(body))),
+            Ok(Some(Err(e))) => Some((Err(e.to_string()), None)),
+            Err(_) => Some((Err("the upload stalled".to_owned()), None)),
+        }
+    })
+}
+
 impl Storage {
     /// Opens the store described by `cfg`. `tmp` holds upload spool files and
     /// should be on the server's own disk.
@@ -345,13 +366,14 @@ impl Storage {
         &self,
         expected: BlobHash,
         enc: Encoding,
-        mut body: S,
+        body: S,
         max_size: u64,
     ) -> Result<Verified, StorageError>
     where
         S: Stream<Item = Result<Bytes, E>> + Unpin,
         E: fmt::Display,
     {
+        let mut body = std::pin::pin!(no_stalls(body, BODY_IDLE));
         let spool = NamedTempFile::new_in(&self.tmp)?;
         let mut out = tokio::fs::File::from_std(spool.reopen()?);
         let mut n: u64 = 0;

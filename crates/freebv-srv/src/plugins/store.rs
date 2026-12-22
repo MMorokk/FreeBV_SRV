@@ -126,6 +126,15 @@ pub fn add_note(c: &Connection, submission: &str, plugin: &str, note: &str) -> R
     Ok(())
 }
 
+/// Forgets what plugins said about a submission.
+pub fn clear_notes(c: &Connection, submission: &str) -> Result<(), DbError> {
+    c.execute(
+        "DELETE FROM submission_plugin_notes WHERE submission_id = ?1",
+        [submission],
+    )?;
+    Ok(())
+}
+
 /// `(plugin, note)` for a submission.
 pub fn notes(c: &Connection, submission: &str) -> Result<Vec<(String, String)>, DbError> {
     let mut st = c.prepare(

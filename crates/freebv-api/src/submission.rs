@@ -212,6 +212,10 @@ pub struct Review {
     /// Shown to the sender. Needed when asking for changes or rejecting.
     #[serde(default)]
     pub message: String,
+    /// [`Submission::updated`] of the version that was looked at. When
+    /// given, the review is refused if the sender changed it since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated: Option<i64>,
 }
 
 /// Checks the parts of a submission the server does not look up.

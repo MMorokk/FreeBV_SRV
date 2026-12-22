@@ -268,6 +268,7 @@ fn probe_pin_setup_upload_download() {
                 &Review {
                     action: ReviewAction::Approve,
                     message: String::new(),
+                    updated: None,
                 },
             )
             .unwrap();
@@ -364,4 +365,50 @@ fn ai_settings_key_and_status() {
     assert_eq!(st.models[0].id, "claude-haiku-5-5");
     assert!(c.ai_ledger(None).unwrap().is_empty());
     assert!(c.info().unwrap().features.iter().any(|f| f == "ai"));
+}
+
+/// A server that never stops answering must not fill the memory.
+#[test]
+fn endless_replies_are_cut_off() {
+    use axum::body::{Body, Bytes};
+    let dir = tempfile::tempdir().unwrap();
+    let tls = freebv_srv::tls::load(&TlsConfig::default(), dir.path()).unwrap();
+    let endless = |ok: bool| {
+        move || async move {
+            let s = futures::stream::repeat_with(|| {
+                Ok::<_, std::io::Error>(Bytes::from(vec![b' '; 1 << 20]))
+            });
+            let status = if ok { 200 } else { 500 };
+            axum::http::Response::builder()
+                .status(status)
+                .body(Body::from_stream(s))
+                .unwrap()
+        }
+    };
+    let app = axum::Router::new()
+        .route("/api/v1/info", axum::routing::get(endless(true)))
+        .route("/api/v1/groups", axum::routing::get(endless(false)));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cfg = tls.config.clone();
+    std::thread::spawn(move || {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(async move {
+                let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                tx.send(l.local_addr().unwrap()).unwrap();
+                freebv_srv::serve::serve(l, cfg, app, std::future::pending())
+                    .await
+                    .unwrap();
+            });
+    });
+    let addr = rx.recv().unwrap().to_string();
+    let c = Client::new(&addr, Trust::Pinned(tls.fingerprint.to_lowercase())).unwrap();
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        done.send((c.info().is_err(), c.groups().is_err())).unwrap();
+    });
+    let r = wait
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("gives up");
+    assert_eq!(r, (true, true));
 }

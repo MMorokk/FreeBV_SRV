@@ -85,7 +85,7 @@ fn run() -> Res {
     if let Some(l) = cli.listen {
         cfg.listen = l;
     }
-    std::fs::create_dir_all(&cfg.data_dir)?;
+    freebv_srv::config::make_data_dir(&cfg.data_dir)?;
     match cli.cmd.unwrap_or(Cmd::Serve) {
         Cmd::Serve => tokio::runtime::Runtime::new()?.block_on(serve(cfg)),
         Cmd::SetupToken => {
@@ -201,7 +201,11 @@ async fn serve(cfg: Config) -> Res {
         let _ = tokio::signal::ctrl_c().await;
         tracing::info!("shutting down");
     };
-    freebv_srv::serve::serve(listener, tls.config, router(state), shutdown).await?;
+    let limits = freebv_srv::serve::Limits {
+        per_address: cfg.connections_per_address,
+        ..Default::default()
+    };
+    freebv_srv::serve::serve_with(listener, tls.config, router(state), limits, shutdown).await?;
     Ok(())
 }
 

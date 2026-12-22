@@ -21,7 +21,7 @@ use freebv_plugin_host::{Grants, Kind, Package, Permission};
 
 use crate::db::{self, Db};
 
-/// Faults in a row before a plugin is stopped until it is turned on again.
+/// Faults in a row before the admin list says so.
 pub const MAX_FAULTS: u32 = 3;
 /// Log lines kept per plugin.
 const LOG_LINES: usize = 200;
@@ -44,6 +44,9 @@ struct Status {
 #[derive(Default)]
 pub struct Plugins {
     running: RwLock<Vec<Arc<Running>>>,
+    /// Enabled plugins that could not start, and what they were granted.
+    /// Their checks still count: nothing may pass a check that didn't run.
+    broken: RwLock<Vec<(String, Vec<String>)>>,
     status: Mutex<HashMap<String, Status>>,
 }
 
@@ -80,6 +83,7 @@ impl Plugins {
         };
         let mut running = Vec::new();
         let mut errors = HashMap::new();
+        let mut broken = Vec::new();
         for r in rows.into_iter().filter(|r| r.kind == "server") {
             if !r.enabled {
                 continue;
@@ -88,6 +92,7 @@ impl Plugins {
                 Ok(p) => running.push(Arc::new(p)),
                 Err(e) => {
                     tracing::warn!("plugin {}: {e}", r.id);
+                    broken.push((r.id.clone(), r.granted.clone()));
                     errors.insert(r.id.clone(), e);
                 }
             }
@@ -104,6 +109,7 @@ impl Plugins {
                 st.entry(id).or_default().error = Some(e);
             }
         }
+        *self.broken.write().unwrap_or_else(|e| e.into_inner()) = broken;
         *self.running.write().unwrap_or_else(|e| e.into_inner()) = running;
     }
 
@@ -146,9 +152,25 @@ impl Plugins {
             .collect()
     }
 
-    /// Any running plugin implements `hook`.
+    /// Enabled plugins that could not start and were allowed to run `hook`.
+    fn missing(&self, hook: &str) -> Vec<String> {
+        let perm = match hook {
+            "upload.validate" => "upload.read",
+            "submission.review" => "submission.read",
+            _ => return Vec::new(),
+        };
+        self.broken
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, granted)| granted.iter().any(|g| g == perm))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Any enabled plugin has a say in `hook`.
     pub fn handles(&self, hook: &str) -> bool {
-        !self.with(hook).is_empty()
+        !self.with(hook).is_empty() || !self.missing(hook).is_empty()
     }
 
     /// Hooks a plugin runs now.
@@ -177,7 +199,9 @@ impl Plugins {
             .unwrap_or_default()
     }
 
-    /// Records a call's outcome; stops a plugin after [`MAX_FAULTS`] in a row.
+    /// Records a call's outcome. A plugin that keeps failing is reported but
+    /// not stopped: each call is a fresh instance with short limits, and
+    /// files made to break a check must not be able to turn it off.
     fn record<T>(
         &self,
         p: &Running,
@@ -199,6 +223,9 @@ impl Plugins {
         };
         match r {
             Ok(c) => {
+                if s.in_a_row >= MAX_FAULTS {
+                    s.error = None;
+                }
                 s.in_a_row = 0;
                 for (l, m) in c.logs {
                     push(s, level(l), m);
@@ -212,13 +239,10 @@ impl Plugins {
                 tracing::warn!("plugin {} {hook}: {e}", p.id);
                 if s.in_a_row >= MAX_FAULTS {
                     s.error = Some(format!(
-                        "stopped after {MAX_FAULTS} failures in a row; turn it off and on to retry"
+                        "failed {} times in a row; what it can't check is refused or waits for \
+                         review, so fix it or turn it off",
+                        s.in_a_row
                     ));
-                    drop(st);
-                    self.running
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .retain(|r| r.id != p.id);
                 }
                 None
             }
@@ -229,6 +253,12 @@ impl Plugins {
     /// A plugin that fails refuses the file: a check that did not run
     /// must not let it through.
     pub fn validate_upload(&self, u: &Upload) -> Result<(), String> {
+        if let Some(id) = self.missing("upload.validate").first() {
+            return Err(format!(
+                "this server's {id} plugin is not running, so files can't be checked; \
+                 tell its admin"
+            ));
+        }
         for p in self.with("upload.validate") {
             match self.record(&p, "upload.validate", p.plugin.validate_upload(u.clone())) {
                 Some(Verdict::Accept) => {}
@@ -250,7 +280,16 @@ impl Plugins {
     /// the notes plugins left, by plugin id. A plugin that fails leaves a
     /// note saying so, which keeps the submission for a person to review.
     pub fn review(&self, s: &Submission) -> Result<Vec<(String, String)>, String> {
-        let mut notes = Vec::new();
+        let mut notes: Vec<(String, String)> = self
+            .missing("submission.review")
+            .into_iter()
+            .map(|id| {
+                (
+                    id,
+                    "not running, so it did not check this submission".into(),
+                )
+            })
+            .collect();
         for p in self.with("submission.review") {
             match self.record(&p, "submission.review", p.plugin.review_submission(s)) {
                 Some(r) => {

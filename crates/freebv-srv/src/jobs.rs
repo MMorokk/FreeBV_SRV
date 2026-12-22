@@ -48,6 +48,9 @@ pub async fn compress_pending(db: &Db, storage: &Storage, batch: usize) -> Resul
     Ok(todo.len())
 }
 
+/// Bytes of file summaries indexed for one device.
+const INDEX_READS: usize = 64 << 20;
+
 /// Reads up to `batch` waiting files with the sandboxed parser (when one is
 /// set up), then rewrites the search entries of up to `batch` queued
 /// devices. Returns how much it did.
@@ -110,9 +113,10 @@ pub async fn index_pending(st: &crate::app::AppState, batch: usize) -> Result<us
                     .map(|(g, _, _)| g)
                     .collect();
                 let mut files = Vec::new();
+                let mut left = INDEX_READS;
                 if let Some(r) = &row {
                     for f in &r.device.files {
-                        if let Some(s) = db::extract_summary(c, &f.blob)? {
+                        if let Some(s) = db::extract_summary(c, &f.blob, &mut left)? {
                             files.push((f.kind, s, f.blob));
                         }
                     }

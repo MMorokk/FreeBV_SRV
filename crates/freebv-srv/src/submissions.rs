@@ -74,6 +74,7 @@ enum Refuse {
     Forbidden(String),
     NotFound,
     TooMany,
+    Changed,
 }
 
 impl From<Refuse> for AppError {
@@ -82,6 +83,10 @@ impl From<Refuse> for AppError {
             Refuse::Bad(m) => AppError::bad(m),
             Refuse::Forbidden(m) => AppError::new(ErrorCode::Forbidden, m),
             Refuse::NotFound => AppError::not_found(),
+            Refuse::Changed => AppError::new(
+                ErrorCode::Conflict,
+                "the submission changed since you opened it; look at it again",
+            ),
             Refuse::TooMany => AppError::new(
                 ErrorCode::RateLimited,
                 "too many submissions waiting; wait for a review or withdraw one",
@@ -271,6 +276,43 @@ async fn load_sub(st: &AppState, u: &User, id: &str) -> AppResult<SubRow> {
         .ok_or_else(AppError::not_found)
 }
 
+/// What the server's plugins say about a submission, by plugin id.
+async fn plugin_review(
+    st: &AppState,
+    me: &UserInfo,
+    sub_id: &str,
+    req: &SubmitRequest,
+) -> AppResult<Vec<(String, String)>> {
+    if !st.plugins.handles("submission.review") {
+        return Ok(Vec::new());
+    }
+    // Sizes as stored; the sender's own numbers mean nothing yet.
+    let hashes: Vec<BlobHash> = req.device.files.iter().map(|f| f.blob).collect();
+    let size = st
+        .db
+        .run(move |c| {
+            let mut n = 0u64;
+            for h in &hashes {
+                n = n.saturating_add(db::blob(c, h)?.map_or(0, |b| b.size));
+            }
+            Ok(n)
+        })
+        .await?;
+    let s = freebv_plugin_host::server::wit::Submission {
+        id: sub_id.to_owned(),
+        name: req.device.name.clone(),
+        submitter: me.name.clone(),
+        files: req.device.files.len() as u32,
+        records: req.records.len() as u32,
+        size,
+    };
+    let st2 = st.clone();
+    tokio::task::spawn_blocking(move || st2.plugins.review(&s))
+        .await
+        .map_err(|_| AppError::internal())?
+        .map_err(|why| AppError::new(ErrorCode::Forbidden, why))
+}
+
 /// `POST /submissions`.
 pub async fn create(
     State(st): State<AppState>,
@@ -282,23 +324,7 @@ pub async fn create(
     let trusted = u.row.trusted;
     let guest = u.row.role == freebv_api::perm::roles::GUEST;
     let sub_id = Id::new().to_string();
-    let notes = if st.plugins.handles("submission.review") {
-        let s = freebv_plugin_host::server::wit::Submission {
-            id: sub_id.clone(),
-            name: req.device.name.clone(),
-            submitter: me.name.clone(),
-            files: req.device.files.len() as u32,
-            records: req.records.len() as u32,
-            size: req.device.files.iter().map(|f| f.size).sum(),
-        };
-        let st2 = st.clone();
-        tokio::task::spawn_blocking(move || st2.plugins.review(&s))
-            .await
-            .map_err(|_| AppError::internal())?
-            .map_err(|why| AppError::new(ErrorCode::Forbidden, why))?
-    } else {
-        Vec::new()
-    };
+    let notes = plugin_review(&st, &me, &sub_id, &req).await?;
     let saved = st
         .db
         .run(move |c| {
@@ -366,6 +392,7 @@ pub async fn update(
     }
     let me = who(&u);
     let sub_id = old.id;
+    let notes = plugin_review(&st, &me, &sub_id, &req).await?;
     let saved = st
         .db
         .run(move |c| {
@@ -394,6 +421,10 @@ pub async fn update(
             )?;
             db::queue_extracts(&tx, &req.device.files)?;
             sdb::drop_unused_staged(&tx, &me.id)?;
+            crate::plugins::store::clear_notes(&tx, &sub_id)?;
+            for (plugin, note) in &notes {
+                crate::plugins::store::add_note(&tx, &sub_id, plugin, note)?;
+            }
             db::audit(&tx, Some(&me.id), "submission.update", &sub_id, &name)?;
             tx.commit()?;
             Ok(Ok(to_api(c, sdb::get(c, &sub_id)?.ok_or(DbError::Join)?)?))
@@ -512,6 +543,9 @@ pub async fn review(
             let Some(cur) = sdb::get(&tx, &sub_id)? else {
                 return Ok(Err(Refuse::NotFound));
             };
+            if r.updated.is_some_and(|seen| seen != cur.updated) {
+                return Ok(Err(Refuse::Changed));
+            }
             let res = match (r.action, cur.state) {
                 (ReviewAction::Approve, SubmissionState::Pending) => {
                     let bodies = cur
@@ -783,8 +817,10 @@ pub async fn delete_device_record(
 }
 
 /// Removes rejected submissions older than the server keeps them and idle
-/// guests, and forgets idle addresses in the request limiter.
+/// guests, and forgets idle addresses and names in the rate limiters.
 pub async fn housekeeping(st: &AppState) -> Result<usize, DbError> {
+    st.login_by_ip.retain_recent();
+    st.login_by_name.retain_recent();
     if let Some(l) = st.request_limiter() {
         l.retain_recent();
     }

@@ -276,6 +276,13 @@ async fn prepare(
     Ok(())
 }
 
+fn no_private_space() -> AppError {
+    AppError::new(
+        ErrorCode::QuotaExceeded,
+        "not enough private space left for this device's files",
+    )
+}
+
 pub async fn create(
     State(st): State<AppState>,
     u: User,
@@ -286,27 +293,25 @@ pub async fn create(
     let id = req.device.id.to_string();
     let detail = format!("{} ({})", req.device.name, req.visibility.as_str());
     let saved = req.clone();
-    let created = st
-        .db
+    st.db
         .run(move |c| {
             // The insert and the check share one connection; SQLite's
             // primary key makes a race end in an error, not a double.
             if db::device(c, &id)?.is_some() {
-                return Ok(false);
+                return Ok(Err(AppError::new(
+                    ErrorCode::Conflict,
+                    "a device with this id is already on the server",
+                )));
             }
-            db::put_device(c, &saved.device, saved.visibility, Some(&uid))?;
+            if !db::put_device_if_space(c, &saved.device, saved.visibility, Some(&uid))? {
+                return Ok(Err(no_private_space()));
+            }
             db::queue_device(c, &saved.device)?;
             db::audit(c, Some(&uid), "device.create", &id, &detail)?;
-            Ok(true)
+            Ok(Ok(()))
         })
-        .await?;
+        .await??;
     st.index_wake.notify_one();
-    if !created {
-        return Err(AppError::new(
-            ErrorCode::Conflict,
-            "a device with this id is already on the server",
-        ));
-    }
     let row = DeviceRow {
         device: req.device,
         visibility: req.visibility,
@@ -353,11 +358,14 @@ pub async fn update(
     let saved = req.clone();
     st.db
         .run(move |c| {
-            db::put_device(c, &saved.device, saved.visibility, owner.as_deref())?;
+            if !db::put_device_if_space(c, &saved.device, saved.visibility, owner.as_deref())? {
+                return Ok(Err(no_private_space()));
+            }
             db::queue_device(c, &saved.device)?;
-            db::audit(c, Some(&uid), "device.update", &id, &detail)
+            db::audit(c, Some(&uid), "device.update", &id, &detail)?;
+            Ok(Ok(()))
         })
-        .await?;
+        .await??;
     st.index_wake.notify_one();
     let row = DeviceRow {
         device: req.device,
@@ -402,6 +410,9 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Bytes of file summaries one search reads to show what matched.
+const SEARCH_READS: usize = 32 << 20;
+
 /// `GET /api/v1/search`.
 pub async fn search(
     State(st): State<AppState>,
@@ -439,6 +450,9 @@ pub async fn search(
         .db
         .run(move |c| {
             let mut hits = Vec::new();
+            // For showing what matched; the hits themselves come from the
+            // index.
+            let mut left = SEARCH_READS;
             for (score, id) in found {
                 // The index may lag behind: check again.
                 let Some(row) = db::device_for(c, &id, viewer.as_deref())? else {
@@ -459,7 +473,7 @@ pub async fn search(
                     text: Vec::new(),
                 };
                 for f in &row.device.files {
-                    let Some(s) = db::extract_summary(c, &f.blob)? else {
+                    let Some(s) = db::extract_summary(c, &f.blob, &mut left)? else {
                         continue;
                     };
                     let room = |v: &Vec<String>| 8usize.saturating_sub(v.len());
