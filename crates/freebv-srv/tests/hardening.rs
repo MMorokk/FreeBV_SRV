@@ -166,7 +166,13 @@ async fn a_role_manager_cannot_grant_rights_they_lack() {
     let t = T::new();
     let admin = t.setup_admin().await;
     let rm = delegate(&t, &admin, "roler", &["content.read", "admin.roles"]).await;
-    let r = put_role(&t, &rm, "roler", &["content.read", "admin.roles", "admin.users"]).await;
+    let r = put_role(
+        &t,
+        &rm,
+        "roler",
+        &["content.read", "admin.roles", "admin.users"],
+    )
+    .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.json());
     let r = put_role(&t, &rm, "viewer", &["content.read"]).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
@@ -208,9 +214,7 @@ async fn uploads_at_the_same_time_share_the_private_space() {
     let a = vec![1u8; 700];
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
     let body = Body::from_stream(futures::stream::unfold(rx, |mut rx| async {
-        rx.recv()
-            .await
-            .map(|b| (Ok::<_, std::io::Error>(b), rx))
+        rx.recv().await.map(|b| (Ok::<_, std::io::Error>(b), rx))
     }));
     tx.send(Bytes::copy_from_slice(&a[..100])).unwrap();
     let req = put(&up, &BlobHash::of(&a).to_string(), "private=true", body);
@@ -289,4 +293,147 @@ async fn files_of_private_devices_count_as_private_however_they_came() {
         )
         .await;
     assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{:?}", r.json());
+}
+
+// ---- rate limits, search and files on disk ---------------------------------
+
+#[test]
+fn addresses_of_one_network_share_a_limit() {
+    use freebv_srv::app::client_key;
+    let key = |s: &str| client_key(s.parse().unwrap());
+    assert_eq!(key("2001:db8:1:2::1"), key("2001:db8:1:2:ffff::9"));
+    assert_ne!(key("2001:db8:1:2::1"), key("2001:db8:1:3::1"));
+    assert_eq!(key("::ffff:192.0.2.7"), key("192.0.2.7"));
+    assert_ne!(key("192.0.2.7"), key("192.0.2.8"));
+}
+
+#[tokio::test]
+async fn one_device_cannot_make_every_search_slow() {
+    let t = T::new();
+    let admin = t.setup_admin().await;
+    let blobs: Vec<_> = (0..20u8).map(|i| vec![i, 7]).collect();
+    for b in &blobs {
+        assert!(t.put_blob(Some(&admin), b, false).await.status.is_success());
+    }
+    let c = t.state.db.conn().unwrap();
+    let summary = json!({"text": "x".repeat(1 << 20)}).to_string();
+    for b in &blobs {
+        c.execute(
+            "INSERT INTO extracts (hash, kind, state, summary, updated)
+             VALUES (?1, 'pdf', 'done', ?2, 0)",
+            (BlobHash::of(b).as_bytes().as_slice(), &summary),
+        )
+        .unwrap();
+    }
+    let mut left = 5 << 20;
+    let read = blobs
+        .iter()
+        .filter(|b| {
+            freebv_srv::db::extract_summary(&c, &BlobHash::of(b), &mut left)
+                .unwrap()
+                .is_some()
+        })
+        .count();
+    assert_eq!(read, 4, "stops at the budget");
+}
+
+#[test]
+fn a_two_factor_step_counts_once() {
+    use freebv_srv::db;
+    let d = db::Db::memory().unwrap();
+    let c = d.conn().unwrap();
+    c.execute(
+        "INSERT INTO users (id, username, password_hash, role, created)
+         VALUES ('u', 'ana', 'x', 'reader', 0)",
+        [],
+    )
+    .unwrap();
+    assert!(db::use_totp_step(&c, "u", 10).unwrap());
+    assert!(!db::use_totp_step(&c, "u", 10).unwrap());
+    assert!(!db::use_totp_step(&c, "u", 9).unwrap());
+    assert!(db::use_totp_step(&c, "u", 11).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn only_the_server_account_can_read_its_database() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    freebv_srv::config::make_data_dir(&data).unwrap();
+    assert_eq!(mode(&data), 0o700);
+    let path = data.join("freebv-srv.db");
+    let db = freebv_srv::db::Db::open(&path).unwrap();
+    assert_eq!(mode(&path), 0o600);
+    assert_eq!(mode(&data.join("freebv-srv.db-wal")), 0o600);
+    drop(db);
+    // One made by an earlier version is closed to others too.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    freebv_srv::db::Db::open(&path).unwrap();
+    assert_eq!(mode(&path), 0o600);
+}
+
+#[test]
+fn files_cannot_be_moved_into_folders_the_server_uses() {
+    use freebv_api::storage::StorageTarget;
+    for name in ["tmp", "tls", "index"] {
+        let t = StorageTarget::Local {
+            folder: name.into(),
+        };
+        assert!(t.validate().is_err(), "{name}");
+    }
+}
+
+// ---- connections -----------------------------------------------------------
+
+#[tokio::test]
+async fn one_address_cannot_take_every_connection() {
+    use freebv_srv::serve::{serve_with, Limits};
+    use tokio::io::AsyncReadExt;
+    let dir = tempfile::tempdir().unwrap();
+    let tls = freebv_srv::tls::load(&freebv_srv::config::TlsConfig::default(), dir.path()).unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let limits = Limits {
+        per_address: 2,
+        count_local: true,
+    };
+    let app = T::new().app;
+    tokio::spawn(serve_with(
+        l,
+        tls.config,
+        app,
+        limits,
+        std::future::pending(),
+    ));
+    let closed = |s: tokio::net::TcpStream| async move {
+        let mut s = s;
+        let mut b = [0u8; 1];
+        matches!(
+            tokio::time::timeout(Duration::from_secs(1), s.read(&mut b)).await,
+            Ok(Ok(0) | Err(_))
+        )
+    };
+    let connect = || tokio::net::TcpStream::connect(addr);
+    let a = connect().await.unwrap();
+    let _b = connect().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(closed(connect().await.unwrap()).await, "a third is refused");
+    drop(a);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!closed(connect().await.unwrap()).await, "room again");
+}
+
+#[tokio::test]
+async fn an_upload_that_stalls_is_dropped() {
+    let silent = futures::stream::pending::<Result<Bytes, String>>();
+    let mut s = Box::pin(freebv_srv::storage::no_stalls(
+        silent,
+        Duration::from_millis(50),
+    ));
+    let r = tokio::time::timeout(Duration::from_secs(5), futures::StreamExt::next(&mut s))
+        .await
+        .expect("gives up");
+    assert!(r.unwrap().is_err());
 }

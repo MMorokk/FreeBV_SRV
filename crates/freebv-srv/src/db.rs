@@ -408,6 +408,10 @@ fn configure(c: &mut Connection) -> rusqlite::Result<()> {
 impl Db {
     /// Opens (or creates) the database file and brings its schema up to date.
     pub fn open(path: &Path) -> Result<Self, DbError> {
+        // It holds password hashes and keys. SQLite gives its -wal and
+        // -shm files the same mode.
+        crate::config::keep_private(path)
+            .map_err(|e| DbError::Corrupt(format!("{}: {e}", path.display())))?;
         Self::from_manager(SqliteConnectionManager::file(path), 8)
     }
 
@@ -1490,12 +1494,14 @@ pub fn set_totp(
     Ok(())
 }
 
-pub fn set_totp_step(c: &Connection, user: &str, step: u64) -> Result<(), DbError> {
-    c.execute(
-        "UPDATE users SET totp_last_step = ?2 WHERE id = ?1",
+/// Marks a code's time step as used. Returns false if that or a later one
+/// was used already, also when two requests send the same code at once.
+pub fn use_totp_step(c: &Connection, user: &str, step: u64) -> Result<bool, DbError> {
+    let n = c.execute(
+        "UPDATE users SET totp_last_step = ?2 WHERE id = ?1 AND totp_last_step < ?2",
         params![user, step as i64],
     )?;
-    Ok(())
+    Ok(n == 1)
 }
 
 pub fn set_session_mfa(c: &Connection, token_hash: &[u8; 32]) -> Result<(), DbError> {
@@ -1636,10 +1642,26 @@ pub fn set_extract(
 }
 
 /// The summary of a file that has been read.
+/// `left` is how many more bytes of summaries the caller wants to read;
+/// one that doesn't fit is skipped, so a device with many large files
+/// can't tie up a search or fill the memory.
 pub fn extract_summary(
     c: &Connection,
     hash: &BlobHash,
+    left: &mut usize,
 ) -> Result<Option<crate::extract::Summary>, DbError> {
+    let size: Option<i64> = c
+        .query_row(
+            "SELECT octet_length(summary) FROM extracts WHERE hash = ?1 AND state = 'done'",
+            [hash.as_bytes().as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    match size.and_then(|n| left.checked_sub(n.max(0) as usize)) {
+        Some(rest) => *left = rest,
+        None => return Ok(None),
+    }
     let j: Option<Option<String>> = c
         .query_row(
             "SELECT summary FROM extracts WHERE hash = ?1 AND state = 'done'",

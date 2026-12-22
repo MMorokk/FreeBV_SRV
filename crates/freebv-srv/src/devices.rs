@@ -410,6 +410,9 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Bytes of file summaries one search reads to show what matched.
+const SEARCH_READS: usize = 32 << 20;
+
 /// `GET /api/v1/search`.
 pub async fn search(
     State(st): State<AppState>,
@@ -447,6 +450,9 @@ pub async fn search(
         .db
         .run(move |c| {
             let mut hits = Vec::new();
+            // For showing what matched; the hits themselves come from the
+            // index.
+            let mut left = SEARCH_READS;
             for (score, id) in found {
                 // The index may lag behind: check again.
                 let Some(row) = db::device_for(c, &id, viewer.as_deref())? else {
@@ -467,7 +473,7 @@ pub async fn search(
                     text: Vec::new(),
                 };
                 for f in &row.device.files {
-                    let Some(s) = db::extract_summary(c, &f.blob)? else {
+                    let Some(s) = db::extract_summary(c, &f.blob, &mut left)? else {
                         continue;
                     };
                     let room = |v: &Vec<String>| 8usize.saturating_sub(v.len());

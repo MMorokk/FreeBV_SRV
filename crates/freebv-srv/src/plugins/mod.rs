@@ -283,7 +283,12 @@ impl Plugins {
         let mut notes: Vec<(String, String)> = self
             .missing("submission.review")
             .into_iter()
-            .map(|id| (id, "not running, so it did not check this submission".into()))
+            .map(|id| {
+                (
+                    id,
+                    "not running, so it did not check this submission".into(),
+                )
+            })
             .collect();
         for p in self.with("submission.review") {
             match self.record(&p, "submission.review", p.plugin.review_submission(s)) {

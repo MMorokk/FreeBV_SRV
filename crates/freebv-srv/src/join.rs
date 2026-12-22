@@ -13,7 +13,7 @@ use freebv_api::settings::JoinMode;
 use freebv_api::ErrorCode;
 use serde::Deserialize;
 
-use crate::app::{check_rate, is_admin_right, AppState, ClientIp, User};
+use crate::app::{check_rate, client_key, is_admin_right, AppState, ClientIp, User};
 use crate::auth::{new_id, new_token, token_hash};
 use crate::db::{self, JoinRow, UserRow};
 use crate::error::{AppError, AppResult};
@@ -167,7 +167,7 @@ pub async fn signup(
     ClientIp(ip): ClientIp,
     Json(req): Json<SignupRequest>,
 ) -> AppResult<(StatusCode, Json<SignupResult>)> {
-    check_rate(&st.login_by_ip, &ip)?;
+    check_rate(&st.login_by_ip, &client_key(ip))?;
     if !valid_username(&req.username) {
         return Err(AppError::bad("usernames are 3 to 32 of a-z, 0-9, _ - ."));
     }
@@ -301,7 +301,7 @@ pub async fn join_status(
     ClientIp(ip): ClientIp,
     Json(req): Json<JoinStatusRequest>,
 ) -> AppResult<Json<JoinStatus>> {
-    check_rate(&st.login_by_ip, &ip)?;
+    check_rate(&st.login_by_ip, &client_key(ip))?;
     let h = token_hash(&req.check_token);
     let j = st
         .db
@@ -416,7 +416,7 @@ pub async fn guest(
     State(st): State<AppState>,
     ClientIp(ip): ClientIp,
 ) -> AppResult<(StatusCode, Json<freebv_api::auth::Session>)> {
-    check_rate(&st.login_by_ip, &ip)?;
+    check_rate(&st.login_by_ip, &client_key(ip))?;
     let ip_s = ip.to_string();
     let row = st
         .db

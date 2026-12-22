@@ -18,7 +18,7 @@ use freebv_api::{BlobHash, ErrorCode};
 use futures::TryStreamExt;
 use serde::Deserialize;
 
-use crate::app::{check_rate, AppState, ClientIp, MaybeUser, User};
+use crate::app::{check_rate, client_key, AppState, ClientIp, MaybeUser, User};
 use crate::auth::{new_id, new_token, token_hash};
 use crate::db::{self, UserRow};
 use crate::error::{AppError, AppResult};
@@ -152,7 +152,7 @@ pub async fn setup(
     ClientIp(ip): ClientIp,
     Json(req): Json<SetupRequest>,
 ) -> AppResult<Json<Session>> {
-    check_rate(&st.login_by_ip, &ip)?;
+    check_rate(&st.login_by_ip, &client_key(ip))?;
     if !valid_username(&req.username) {
         return Err(AppError::bad("usernames are 3 to 32 of a-z, 0-9, _ - ."));
     }
@@ -206,7 +206,7 @@ pub async fn login(
     ClientIp(ip): ClientIp,
     Json(req): Json<LoginRequest>,
 ) -> AppResult<Json<Session>> {
-    check_rate(&st.login_by_ip, &ip)?;
+    check_rate(&st.login_by_ip, &client_key(ip))?;
     if req.username.len() > 64 || req.password.len() > 1024 {
         return Err(AppError::bad("username or password too long"));
     }
@@ -258,10 +258,7 @@ pub(crate) async fn check_totp(st: &AppState, user: &str, code: &str) -> AppResu
             };
             let now = db::now().max(0) as u64;
             match totp::verify(&secret, &code, now, last) {
-                Some(step) => {
-                    db::set_totp_step(c, &uid, step)?;
-                    Ok(true)
-                }
+                Some(step) => db::use_totp_step(c, &uid, step),
                 None => Ok(false),
             }
         })

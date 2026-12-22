@@ -625,9 +625,8 @@ async fn a_review_only_counts_for_the_version_that_was_read() {
     let read = submit_ok(&s.t, &s.ana, &request(vec![])).await;
     let mut other = request(vec![]);
     other.device.name = "Something else entirely".into();
-    let r = s
-        .t
-        .call(
+    let r =
+        s.t.call(
             Method::PUT,
             &format!("/submissions/{}", read.id),
             Some(&s.ana),
@@ -639,14 +638,22 @@ async fn a_review_only_counts_for_the_version_that_was_read() {
 
     let approve = |seen: i64| json!({"action": "approve", "updated": seen});
     let path = format!("/submissions/{}/review", read.id);
-    let r = s
-        .t
-        .call(Method::POST, &path, Some(&s.moder), Some(approve(read.updated)))
+    let r =
+        s.t.call(
+            Method::POST,
+            &path,
+            Some(&s.moder),
+            Some(approve(read.updated)),
+        )
         .await;
     assert_eq!(r.status, StatusCode::CONFLICT, "{:?}", r.json());
-    let r = s
-        .t
-        .call(Method::POST, &path, Some(&s.moder), Some(approve(now.updated)))
+    let r =
+        s.t.call(
+            Method::POST,
+            &path,
+            Some(&s.moder),
+            Some(approve(now.updated)),
+        )
         .await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
 }

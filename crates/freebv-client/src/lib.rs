@@ -181,8 +181,26 @@ fn build_http(cfg: rustls::ClientConfig) -> Result<reqwest::blocking::Client> {
 }
 
 fn parse<T: DeserializeOwned>(res: Response) -> Result<T> {
-    let res = check(res)?;
-    Ok(res.json()?)
+    let body = read_reply(check(res)?, MAX_REPLY)?;
+    serde_json::from_slice(&body).map_err(|e| ClientError::Protocol(e.to_string()))
+}
+
+/// Largest JSON reply read from a server.
+const MAX_REPLY: u64 = 64 << 20;
+/// Largest error reply.
+const MAX_ERROR: u64 = 64 << 10;
+
+/// Reads a reply into memory, giving up past `max` bytes: servers are not
+/// trusted to stop.
+fn read_reply(res: Response, max: u64) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    res.take(max + 1)
+        .read_to_end(&mut body)
+        .map_err(|e| ClientError::Protocol(e.to_string()))?;
+    if body.len() as u64 > max {
+        return Err(ClientError::TooLarge(max));
+    }
+    Ok(body)
 }
 
 fn check(res: Response) -> Result<Response> {
@@ -190,7 +208,7 @@ fn check(res: Response) -> Result<Response> {
         return Ok(res);
     }
     let status = res.status();
-    let body = res.bytes().unwrap_or_default();
+    let body = read_reply(res, MAX_ERROR).unwrap_or_default();
     Err(match serde_json::from_slice::<ApiError>(&body) {
         Ok(e) => ClientError::Api(e),
         Err(_) => ClientError::Protocol(format!("HTTP {status}")),

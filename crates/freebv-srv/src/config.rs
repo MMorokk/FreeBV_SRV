@@ -29,6 +29,48 @@ pub struct Config {
     /// "On this network". Off for servers that only listen on localhost.
     #[serde(default = "yes")]
     pub lan_discovery: bool,
+    /// Most connections one address (or IPv6 network) may hold at once; 0
+    /// for no limit. This computer and local networks are not counted, so
+    /// a reverse proxy there is fine.
+    #[serde(default = "default_connections")]
+    pub connections_per_address: usize,
+}
+
+/// Creates the data folder, closed to other accounts on the computer. One
+/// that exists keeps its mode.
+pub fn make_data_dir(dir: &Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(dir)
+}
+
+/// Makes `file` (created if missing) readable by this account only.
+pub(crate) fn keep_private(file: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(file)?;
+        let mode = f.metadata()?.permissions().mode();
+        if mode & 0o077 != 0 {
+            // Another owner may have set it up on purpose; keep going.
+            if let Err(e) = f.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+                tracing::warn!("{} is readable by others: {e}", file.display());
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = file;
+    Ok(())
+}
+
+fn default_connections() -> usize {
+    256
 }
 
 fn yes() -> bool {
@@ -89,6 +131,7 @@ impl Default for Config {
             tls: TlsConfig::default(),
             storage: None,
             lan_discovery: true,
+            connections_per_address: default_connections(),
         }
     }
 }

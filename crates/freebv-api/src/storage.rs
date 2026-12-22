@@ -62,7 +62,7 @@ impl StorageTarget {
                     && folder
                         .chars()
                         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                    && !matches!(folder.as_str(), "tmp" | "tls");
+                    && !matches!(folder.as_str(), "tmp" | "tls" | "index");
                 if ok {
                     Ok(())
                 } else {
