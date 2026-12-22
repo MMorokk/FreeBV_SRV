@@ -208,7 +208,7 @@ async fn updates_are_checked() {
 }
 
 #[tokio::test]
-async fn misbehaving_plugin_fails_closed_then_stops() {
+async fn a_check_that_keeps_failing_keeps_refusing() {
     let t = T::new();
     let admin = t.setup_admin().await;
     let (_, up) = t.user(&admin, "up1", "uploader").await;
@@ -233,23 +233,41 @@ async fn misbehaving_plugin_fails_closed_then_stops() {
             .unwrap()
             .contains("could not check"));
     }
-    // ...until it is stopped after three failures in a row.
-    assert!(t
-        .put_blob(Some(&up), b"x3", false)
-        .await
-        .status
-        .is_success());
+    // ...however often it fails: files made to break the check must not
+    // turn it off.
+    let r = t.put_blob(Some(&up), b"x3", false).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.json());
     let list: Vec<PluginInfo> =
         serde_json::from_slice(&t.get("/admin/plugins", Some(&admin)).await.body).unwrap();
-    assert!(list[0].error.as_deref().unwrap().contains("stopped"));
-    assert_eq!(list[0].faults, 3);
-    assert!(list[0].hooks.is_empty());
+    assert!(list[0].error.as_deref().unwrap().contains("in a row"));
+    assert_eq!(list[0].faults, 4);
 
-    // Turning it off and on runs it again.
+    // The admin decides to go without it.
     patch(&t, &admin, "hostile-server", json!({"enabled": false})).await;
-    patch(&t, &admin, "hostile-server", json!({"enabled": true})).await;
     let r = t.put_blob(Some(&up), b"x4", false).await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(r.status.is_success(), "{:?}", r.json());
+}
+
+#[tokio::test]
+async fn an_enabled_check_that_cannot_start_refuses_files() {
+    let t = T::new();
+    let admin = t.setup_admin().await;
+    let (_, up) = t.user(&admin, "up1", "uploader").await;
+    let (sk, _) = generate_key().unwrap();
+    install_ok(&t, &admin, guard("0.1.0", &sk), "").await;
+    // The stored package is damaged; the server starts again.
+    t.state
+        .db
+        .conn()
+        .unwrap()
+        .execute("UPDATE plugins SET package = x'00'", [])
+        .unwrap();
+    t.state.load_plugins();
+    let r = t.put_blob(Some(&up), b"a board", false).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.json());
+    patch(&t, &admin, "upload-guard", json!({"enabled": false})).await;
+    let r = t.put_blob(Some(&up), b"a board", false).await;
+    assert!(r.status.is_success(), "{:?}", r.json());
 }
 
 fn file(data: &[u8], name: &str) -> DeviceFile {
@@ -313,6 +331,29 @@ async fn plugin_notes_keep_trusted_submissions_for_review() {
     assert_eq!(s.state, SubmissionState::Pending);
     assert_eq!(s.plugin_notes.len(), 1);
     assert_eq!(s.plugin_notes[0].plugin, "upload-guard");
+    assert_eq!(s.plugin_notes[0].note, "files only, no notes or readings");
+
+    // Changing the submission runs the checks on the new content.
+    t.state
+        .db
+        .conn()
+        .unwrap()
+        .execute(
+            "UPDATE submission_plugin_notes SET note = 'about the old content'",
+            [],
+        )
+        .unwrap();
+    let r = t
+        .call(
+            Method::PUT,
+            &format!("/submissions/{}", s.id),
+            Some(&ana),
+            Some(serde_json::to_value(&req).unwrap()),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+    let s: Submission = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(s.plugin_notes.len(), 1);
     assert_eq!(s.plugin_notes[0].note, "files only, no notes or readings");
 }
 

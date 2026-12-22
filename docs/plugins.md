@@ -33,9 +33,9 @@ A plugin may also keep up to 8 MiB of its own data (`server.kv`).
 - A submission with a plugin note always waits for a moderator, even from a
   trusted member.
 - If an upload check fails (crash, too slow), the upload is refused: a
-  check that did not finish never lets a file through. After three failures
-  in a row the plugin is stopped and shows an error; turn it off and on to
-  retry. Each plugin's log is under **Log**.
+  check that did not finish never lets a file through. The same goes
+  for an enabled plugin that can't start. After three failures in a row the
+  plugin list shows an error, but the check stays on until you turn it off. Each plugin's log is under **Log**.
 
 ## App plugins
 

@@ -874,6 +874,38 @@ pub fn device(c: &Connection, id: &str) -> Result<Option<DeviceRow>, DbError> {
 }
 
 /// Adds or replaces a device and its file list.
+/// [`put_device`], unless it would take the owner past the space for
+/// private files. Returns false, with nothing saved, if so.
+pub fn put_device_if_space(
+    c: &mut Connection,
+    d: &freebv_api::device::Device,
+    visibility: freebv_api::device::Visibility,
+    owner: Option<&str>,
+) -> Result<bool, DbError> {
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let Some(owner) = owner else {
+        put_device_in(&tx, d, visibility, None)?;
+        tx.commit()?;
+        return Ok(true);
+    };
+    let before = private_files_used(&tx, owner)?;
+    put_device_in(&tx, d, visibility, Some(owner))?;
+    let after = private_files_used(&tx, owner)?;
+    if after > before {
+        if let Some(u) = user_by_id(&tx, owner)? {
+            let quota = u
+                .private_files_quota
+                .unwrap_or(settings(&tx)?.private_files_quota)
+                .saturating_add(u.bonus_bytes);
+            if after > quota {
+                return Ok(false);
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
 pub fn put_device(
     c: &mut Connection,
     d: &freebv_api::device::Device,
@@ -975,11 +1007,17 @@ pub fn list_devices(
     rows.into_iter().map(parse_device).collect()
 }
 
-/// Bytes of private files a user holds (original sizes).
+/// Bytes of private files a user holds (original sizes): private uploads,
+/// and files of their private devices that are not public anyway.
 pub fn private_files_used(c: &Connection, user: &str) -> Result<u64, DbError> {
     let n: i64 = c.query_row(
-        "SELECT COALESCE(SUM(b.size), 0) FROM blob_refs r JOIN blobs b ON b.hash = r.hash
-         WHERE r.user_id = ?1 AND r.private = 1",
+        "SELECT COALESCE(SUM(b.size), 0) FROM blobs b WHERE b.hash IN (
+             SELECT r.hash FROM blob_refs r WHERE r.user_id = ?1 AND r.private = 1
+             UNION
+             SELECT f.hash FROM devices d JOIN device_files f ON f.device_id = d.id
+             WHERE d.owner = ?1 AND d.visibility = 'private' AND NOT EXISTS (
+                 SELECT 1 FROM device_files g JOIN devices e ON e.id = g.device_id
+                 WHERE g.hash = f.hash AND e.visibility = 'public'))",
         [user],
         |r| r.get(0),
     )?;

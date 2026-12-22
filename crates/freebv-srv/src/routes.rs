@@ -22,6 +22,7 @@ use crate::app::{check_rate, AppState, ClientIp, MaybeUser, User};
 use crate::auth::{new_id, new_token, token_hash};
 use crate::db::{self, UserRow};
 use crate::error::{AppError, AppResult};
+use crate::storage::StorageError;
 use crate::{setup, totp};
 
 // ---- public -------------------------------------------------------------
@@ -457,6 +458,23 @@ fn header_u64(h: &HeaderMap, name: &str) -> AppResult<Option<u64>> {
         .transpose()
 }
 
+/// Bytes that count against the limit an upload falls under.
+fn space_used(
+    c: &rusqlite::Connection,
+    user: &str,
+    staged: bool,
+    guest: bool,
+) -> Result<u64, db::DbError> {
+    if staged && guest {
+        // All guests share one `submission_space`.
+        crate::submissions_db::staged_used_by_guests(c)
+    } else if staged {
+        crate::submissions_db::staged_used(c, user)
+    } else {
+        db::private_files_used(c, user)
+    }
+}
+
 pub async fn put_blob(
     State(st): State<AppState>,
     u: User,
@@ -491,14 +509,7 @@ pub async fn put_blob(
     let (settings, used, known, blocked) = st
         .db
         .run(move |c| {
-            let used = if staged && guest {
-                // All guests share one `submission_space`.
-                crate::submissions_db::staged_used_by_guests(c)?
-            } else if staged {
-                crate::submissions_db::staged_used(c, &uid)?
-            } else {
-                db::private_files_used(c, &uid)?
-            };
+            let used = space_used(c, &uid, staged, guest)?;
             Ok((
                 db::settings(c)?,
                 used,
@@ -535,6 +546,12 @@ pub async fn put_blob(
         ));
     }
     let max = settings.max_file_size;
+    // Never take in more than could be kept.
+    let room = if limited {
+        quota.saturating_sub(used)
+    } else {
+        max
+    };
     let size_hint = declared.or(known.as_ref().map(|b| b.size));
     if let Some(n) = size_hint {
         if n > max {
@@ -551,11 +568,13 @@ pub async fn put_blob(
     // The bytes are always received and checked, even for a blob the server
     // already has: holding the file is what grants access to it.
     let stream = body.into_data_stream().map_err(|e| e.to_string());
-    let verified = st.storage.receive(hash, enc, stream, max).await?;
+    let verified = match st.storage.receive(hash, enc, stream, max.min(room)).await {
+        Err(StorageError::TooLarge { .. }) if room < max => {
+            return Err(AppError::new(ErrorCode::QuotaExceeded, full));
+        }
+        r => r?,
+    };
     let size = verified.size;
-    if limited && used.saturating_add(size) > quota {
-        return Err(AppError::new(ErrorCode::QuotaExceeded, full));
-    }
     if st.plugins.handles("upload.validate") {
         let visibility = if staged {
             "staged"
@@ -591,17 +610,32 @@ pub async fn put_blob(
     let created = st
         .db
         .run(move |c| {
-            let tx = c.transaction()?;
+            let mut tx = c.transaction()?;
+            // Writing first takes the write lock: the space can't change
+            // between the two looks at it below.
             let created = db::insert_blob(&tx, &hash, size)?;
+            let sp = tx.savepoint()?;
+            let used = |c: &rusqlite::Connection| space_used(c, &uid, staged, guest);
+            let before = used(&sp)?;
             if staged {
-                crate::submissions_db::add_staged_ref(&tx, &hash, &uid)?;
+                crate::submissions_db::add_staged_ref(&sp, &hash, &uid)?;
             } else {
-                db::add_blob_ref(&tx, &hash, &uid, private)?;
+                db::add_blob_ref(&sp, &hash, &uid, private)?;
+            }
+            let after = used(&sp)?;
+            let fits = !limited || after <= before || after <= quota;
+            if fits {
+                sp.commit()?;
+            } else {
+                // Another upload took the space meanwhile. The file stays
+                // listed with no user, so the cleanup removes it.
+                drop(sp);
             }
             tx.commit()?;
-            Ok(created)
+            Ok(fits.then_some(created))
         })
-        .await?;
+        .await?
+        .ok_or_else(|| AppError::new(ErrorCode::QuotaExceeded, full))?;
     if created {
         st.compress_wake.notify_one();
     }
@@ -725,24 +759,25 @@ pub async fn put_settings(
     let uid = u.row.id.clone();
     let saved = s.clone();
     let rpm = s.requests_per_minute;
-    let ok = st
-        .db
+    st.db
         .run(move |c| {
-            if db::role(c, &s.default_role)?.is_none() {
-                return Ok(false);
-            }
             let tx = c.transaction()?;
+            let Some(role) = db::role(&tx, &s.default_role)? else {
+                return Ok(Err(AppError::bad(
+                    "default_role names a role that doesn't exist",
+                )));
+            };
+            if s.default_role != db::settings(&tx)?.default_role && !u.covers_admin_rights(&role) {
+                return Ok(Err(beyond_own_rights()));
+            }
             db::set_settings(&tx, &s)?;
             db::audit(&tx, Some(&uid), "settings.update", "", "")?;
             tx.commit()?;
-            Ok(true)
+            Ok(Ok(()))
         })
-        .await?;
-    if ok {
-        st.set_request_limit(rpm);
-    }
-    ok.then_some(Json(saved))
-        .ok_or_else(|| AppError::bad("default_role names a role that doesn't exist"))
+        .await??;
+    st.set_request_limit(rpm);
+    Ok(Json(saved))
 }
 
 pub async fn get_roles(State(st): State<AppState>, u: User) -> AppResult<Json<Vec<Role>>> {
@@ -753,6 +788,13 @@ pub async fn get_roles(State(st): State<AppState>, u: User) -> AppResult<Json<Ve
     };
     u.require_admin(&st, perm).await?;
     Ok(Json(st.db.run(|c| db::roles(c)).await?))
+}
+
+fn beyond_own_rights() -> AppError {
+    AppError::new(
+        ErrorCode::Forbidden,
+        "this needs admin rights that your own role doesn't have",
+    )
 }
 
 fn valid_role_name(n: &str) -> bool {
@@ -794,13 +836,26 @@ pub async fn put_role(
         .db
         .run(move |c| {
             let tx = c.transaction()?;
+            let old = db::role(&tx, &r.name)?;
+            let added = Role {
+                permissions: r
+                    .permissions
+                    .iter()
+                    .filter(|p| !old.as_ref().is_some_and(|o| o.allows(p.as_str())))
+                    .cloned()
+                    .collect(),
+                ..r.clone()
+            };
+            if !u.covers_admin_rights(&added) {
+                return Ok(Err(beyond_own_rights()));
+            }
             db::put_role(&tx, &r)?;
             db::audit(&tx, Some(&uid), "role.update", &r.name, "")?;
             let saved = db::role(&tx, &r.name)?;
             tx.commit()?;
-            Ok(saved)
+            Ok(Ok(saved))
         })
-        .await?;
+        .await??;
     saved.map(Json).ok_or_else(AppError::internal)
 }
 
@@ -901,8 +956,11 @@ pub async fn create_user(
                 Some(r) => r,
                 None => db::settings(&tx)?.default_role,
             };
-            if db::role(&tx, &role)?.is_none() {
+            let Some(r) = db::role(&tx, &role)? else {
                 return Ok(Err(AppError::bad("no such role")));
+            };
+            if !u.covers_admin_rights(&r) {
+                return Ok(Err(beyond_own_rights()));
             }
             let row = UserRow {
                 id: new_id(),
@@ -983,10 +1041,20 @@ pub async fn update_user(
             {
                 return Ok(Err(AppError::forbidden()));
             }
+            // Nor can anyone act on an account with admin rights they lack.
+            if target_role
+                .as_ref()
+                .is_some_and(|r| !u.covers_admin_rights(r))
+            {
+                return Ok(Err(beyond_own_rights()));
+            }
             let mut sign_out = false;
             if let Some(role) = req.role {
-                if db::role(&tx, &role)?.is_none() {
+                let Some(r) = db::role(&tx, &role)? else {
                     return Ok(Err(AppError::bad("no such role")));
+                };
+                if !u.covers_admin_rights(&r) {
+                    return Ok(Err(beyond_own_rights()));
                 }
                 row.role = role;
                 sign_out = true;

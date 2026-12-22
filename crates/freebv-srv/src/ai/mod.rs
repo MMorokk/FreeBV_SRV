@@ -281,7 +281,7 @@ pub async fn turn(
             ),
         ));
     }
-    let _permit = st
+    let permit = st
         .ai
         .gate
         .enter(u.id(), s.turns_per_minute, s.concurrent_turns)
@@ -300,6 +300,26 @@ pub async fn turn(
         tools,
         messages: req.messages,
     };
+    // On its own task: the call costs money from here on, so it is recorded
+    // even when the app stops waiting for the answer.
+    let user = u.id().to_owned();
+    tokio::spawn(async move {
+        let _permit = permit;
+        finish_turn(&st, s, key, model, call, user).await
+    })
+    .await
+    .map_err(|_| AppError::internal())?
+}
+
+/// Makes the call and charges for it.
+async fn finish_turn(
+    st: &AppState,
+    s: AiSettings,
+    key: String,
+    model: &'static freebv_ai::Model,
+    call: Request,
+    uid: String,
+) -> AppResult<Json<TurnReply>> {
     let http = st.ai.http()?;
     let resp = anthropic::send(http, &st.ai.url(), &key, &call)
         .await
@@ -310,7 +330,6 @@ pub async fn turn(
     let text = s
         .store_conversations
         .then(|| serde_json::json!({"messages": call.messages, "reply": resp.content}).to_string());
-    let uid = u.id().to_owned();
     let answered = if resp.model.is_empty() {
         model.id.to_owned()
     } else {

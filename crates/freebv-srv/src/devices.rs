@@ -276,6 +276,13 @@ async fn prepare(
     Ok(())
 }
 
+fn no_private_space() -> AppError {
+    AppError::new(
+        ErrorCode::QuotaExceeded,
+        "not enough private space left for this device's files",
+    )
+}
+
 pub async fn create(
     State(st): State<AppState>,
     u: User,
@@ -286,27 +293,25 @@ pub async fn create(
     let id = req.device.id.to_string();
     let detail = format!("{} ({})", req.device.name, req.visibility.as_str());
     let saved = req.clone();
-    let created = st
-        .db
+    st.db
         .run(move |c| {
             // The insert and the check share one connection; SQLite's
             // primary key makes a race end in an error, not a double.
             if db::device(c, &id)?.is_some() {
-                return Ok(false);
+                return Ok(Err(AppError::new(
+                    ErrorCode::Conflict,
+                    "a device with this id is already on the server",
+                )));
             }
-            db::put_device(c, &saved.device, saved.visibility, Some(&uid))?;
+            if !db::put_device_if_space(c, &saved.device, saved.visibility, Some(&uid))? {
+                return Ok(Err(no_private_space()));
+            }
             db::queue_device(c, &saved.device)?;
             db::audit(c, Some(&uid), "device.create", &id, &detail)?;
-            Ok(true)
+            Ok(Ok(()))
         })
-        .await?;
+        .await??;
     st.index_wake.notify_one();
-    if !created {
-        return Err(AppError::new(
-            ErrorCode::Conflict,
-            "a device with this id is already on the server",
-        ));
-    }
     let row = DeviceRow {
         device: req.device,
         visibility: req.visibility,
@@ -353,11 +358,14 @@ pub async fn update(
     let saved = req.clone();
     st.db
         .run(move |c| {
-            db::put_device(c, &saved.device, saved.visibility, owner.as_deref())?;
+            if !db::put_device_if_space(c, &saved.device, saved.visibility, owner.as_deref())? {
+                return Ok(Err(no_private_space()));
+            }
             db::queue_device(c, &saved.device)?;
-            db::audit(c, Some(&uid), "device.update", &id, &detail)
+            db::audit(c, Some(&uid), "device.update", &id, &detail)?;
+            Ok(Ok(()))
         })
-        .await?;
+        .await??;
     st.index_wake.notify_one();
     let row = DeviceRow {
         device: req.device,

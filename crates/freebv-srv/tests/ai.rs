@@ -446,3 +446,31 @@ async fn rewards_respect_the_monthly_cap_and_the_switch() {
     // 900, then only 100 more fits under the cap.
     assert_eq!(status(&s, &s.ana).await.bonus, 1000);
 }
+
+#[tokio::test]
+async fn a_turn_the_app_gave_up_on_is_still_counted() {
+    let s = setup().await;
+    turn_on(&s).await;
+    adult(&s, &s.ana).await;
+    // An AI service that takes a moment to answer.
+    let app = axum::Router::new().route(
+        "/v1/messages",
+        axum::routing::post(|| async {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            axum::Json(answer())
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    s.t.state.ai.set_url(&format!("http://{addr}/v1/messages"));
+
+    let gave_up = tokio::time::timeout(
+        std::time::Duration::from_millis(150),
+        ask(&s, &s.ana, question("a")),
+    )
+    .await;
+    assert!(gave_up.is_err());
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    assert_eq!(status(&s, &s.ana).await.allowance_left, 993);
+}

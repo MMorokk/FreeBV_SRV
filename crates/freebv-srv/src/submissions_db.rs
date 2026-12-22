@@ -150,7 +150,7 @@ pub fn insert(c: &Connection, id: &str, submitter: &str, x: &Content<'_>) -> Res
 pub fn replace(c: &Connection, id: &str, x: &Content<'_>) -> Result<(), DbError> {
     c.execute(
         "UPDATE submissions SET target = ?2, state = 'pending', json = ?3, name = ?4,
-             files = ?5, records = ?6, size = ?7, updated = ?8
+             files = ?5, records = ?6, size = ?7, updated = MAX(?8, updated + 1)
          WHERE id = ?1",
         params![
             id,
