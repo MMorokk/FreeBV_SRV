@@ -132,7 +132,7 @@ jobs:
         run: |
           tags=$(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON")
           docker buildx imagetools create $tags $(for f in digests/*; do echo "$IMAGE@$(cat "$f")"; done)
-      - uses: sigstore/cosign-installer@v4
+      - uses: sigstore/cosign-installer@v4.1.3 # exact: there is no moving v4 tag, and this release is immutable
       - name: Sign (keyless, GitHub OIDC)
         run: |
           digest=$(docker buildx imagetools inspect "$IMAGE:edge" --format '{{json .Manifest}}' | jq -r .digest)
