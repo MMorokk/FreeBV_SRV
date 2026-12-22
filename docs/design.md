@@ -72,6 +72,16 @@ against the database again before it is returned, so a stale index never
 shows a private device. `pending` in the reply says how many files are still
 waiting to be read, so a new upload can be told apart from "no match".
 
+### Community notes
+
+`GET /search/notes` finds single notes, for people and for FreeBV's AI help.
+It covers only notes published with a device through a submission, and only
+while that device is public. Notes people sync for themselves are never
+indexed, and neither are notes of private, shared or unlisted devices, so
+they can't be found even by their owner this way. A note matches with any
+word of the search; words in the note count more than the device's name.
+Notes on the board file the app has open come first.
+
 ### Files are read in a sandbox
 
 Boardview and PDF parsers handle files written by strangers, so they never

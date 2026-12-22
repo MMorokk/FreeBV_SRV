@@ -16,6 +16,7 @@ struct Server {
     addr: String,
     fingerprint: String,
     setup_token: String,
+    state: AppState,
     _dir: tempfile::TempDir,
 }
 
@@ -32,6 +33,7 @@ fn start() -> Server {
     )
     .unwrap();
     let state = AppState::new(db, storage);
+    let ai = state.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     let cfg = tls.config.clone();
     std::thread::spawn(move || {
@@ -49,6 +51,7 @@ fn start() -> Server {
         addr: addr.to_string(),
         fingerprint: tls.fingerprint,
         setup_token,
+        state: ai,
         _dir: dir,
     }
 }
@@ -365,6 +368,90 @@ fn ai_settings_key_and_status() {
     assert_eq!(st.models[0].id, "claude-haiku-5-5");
     assert!(c.ai_ledger(None).unwrap().is_empty());
     assert!(c.info().unwrap().features.iter().any(|f| f == "ai"));
+
+    // A live answer, from a stand-in for the AI service that waits for
+    // us before it goes on.
+    assert!(st.streaming);
+    let go = Arc::new(tokio::sync::Notify::new());
+    s.state.ai.set_url(&stand_in(go.clone()));
+    let q = freebv_api::ai::TurnRequest {
+        model: String::new(),
+        messages: vec![serde_json::json!({"role": "user", "content": "hi"})],
+        tools: Vec::new(),
+    };
+    let mut seen = Vec::new();
+    let r = c
+        .ai_turn_stream(&q, &mut |t| {
+            seen.push(t.to_owned());
+            go.notify_one();
+            true
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(seen, ["Hello ", "there"], "the first before the second");
+    assert_eq!(r.content[0]["text"], "Hello there");
+    // Hanging up.
+    let r = c.ai_turn_stream(&q, &mut |_| false).unwrap();
+    assert!(r.is_none());
+    go.notify_one();
+
+    // Community notes: none yet, but the route and its query work.
+    let f = freebv_api::search::NOTES_FEATURE;
+    assert!(c.info().unwrap().features.iter().any(|x| x == f));
+    let n = c
+        .search_notes(&freebv_api::search::NoteQuery {
+            q: "short on PP3V3".into(),
+            board: Some(freebv_api::BlobHash::of(b"board")),
+            board_only: true,
+            limit: Some(5),
+        })
+        .unwrap();
+    assert!(n.notes.is_empty());
+}
+
+/// An AI service that streams "Hello ", waits for `go`, then "there".
+fn stand_in(go: Arc<tokio::sync::Notify>) -> String {
+    let ev = |v: &str| format!("data: {v}\n\n");
+    let first = ev(
+        r#"{"type":"message_start","message":{"model":"claude-haiku-5-5","content":[],"usage":{"input_tokens":5,"output_tokens":1}}}"#,
+    ) + &ev(
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+    ) + &ev(
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello "}}"#,
+    );
+    let rest = ev(
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"there"}}"#,
+    ) + &ev(r#"{"type":"content_block_stop","index":0}"#)
+        + &ev(
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}"#,
+        )
+        + &ev(r#"{"type":"message_stop"}"#);
+    let app = axum::Router::new().route(
+        "/v1/messages",
+        axum::routing::post(move || {
+            let (go, first, rest) = (go.clone(), first.clone(), rest.clone());
+            async move {
+                use futures::StreamExt;
+                let a = futures::stream::once(async move { first });
+                let b = futures::stream::once(async move {
+                    go.notified().await;
+                    rest
+                });
+                axum::body::Body::from_stream(a.chain(b).map(Ok::<_, std::io::Error>))
+            }
+        }),
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(async move {
+                let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                tx.send(l.local_addr().unwrap()).unwrap();
+                axum::serve(l, app).await.unwrap();
+            });
+    });
+    format!("http://{}/v1/messages", rx.recv().unwrap())
 }
 
 /// A server that never stops answering must not fill the memory.

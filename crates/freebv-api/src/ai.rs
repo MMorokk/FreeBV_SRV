@@ -11,6 +11,10 @@
 //!   has left.
 //! - `POST /api/v1/ai/turn` ([`TurnRequest`] -> [`TurnReply`]): one model
 //!   call. Needs `ai.use`.
+//! - `POST /api/v1/ai/turn/stream` (the same request): the same call, with
+//!   the answer's text as it is written. The reply is one JSON
+//!   [`TurnEvent`] per line (`application/x-ndjson`). Servers that have it
+//!   say so in [`AiStatus::streaming`].
 //! - `POST /api/v1/ai/confirm-age`: the caller says they are 18 or older
 //!   (servers with [`AiSettings::adults_only`]).
 //! - `GET /api/v1/ai/ledger?user=` ([`LedgerEntry`] list): credit changes;
@@ -31,11 +35,19 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::ApiError;
+
 /// What one credit is worth, in US dollars.
 pub const CREDIT_USD: f64 = 0.001;
 
 /// Most messages in one turn's history.
 pub const MAX_MESSAGES_LIMIT: u32 = 1000;
+
+/// Most photos an admin may allow in one conversation.
+pub const MAX_PHOTOS_LIMIT: u32 = 20;
+
+/// Largest photo in a turn, in bytes of base64.
+pub const MAX_PHOTO_BASE64: usize = 5 << 20;
 
 /// Longest reason given for a block or a credit change.
 pub const MAX_REASON: usize = 200;
@@ -61,6 +73,8 @@ pub struct AiSettings {
     pub max_input_tokens: u32,
     /// Most messages in one conversation.
     pub max_messages: u32,
+    /// Most photos in one conversation. 0: members can't send photos.
+    pub max_photos: u32,
     /// Turns one member may start per minute.
     pub turns_per_minute: u32,
     /// Turns one member may have running at once.
@@ -95,6 +109,7 @@ impl Default for AiSettings {
             monthly_budget_usd: 20,
             max_input_tokens: 150_000,
             max_messages: 200,
+            max_photos: 0,
             turns_per_minute: 10,
             concurrent_turns: 1,
             min_account_days: 0,
@@ -141,6 +156,9 @@ impl AiSettings {
         }
         if !(2..=MAX_MESSAGES_LIMIT).contains(&self.max_messages) {
             return bad("max_messages", "between 2 and 1000");
+        }
+        if self.max_photos > MAX_PHOTOS_LIMIT {
+            return bad("max_photos", "at most 20");
         }
         if !(1..=600).contains(&self.turns_per_minute) {
             return bad("turns_per_minute", "between 1 and 600");
@@ -242,6 +260,12 @@ pub struct AiStatus {
     pub reward_board: u64,
     pub reward_note: u64,
     pub reward_reading_set: u64,
+    /// The server has `POST /ai/turn/stream`.
+    #[serde(default)]
+    pub streaming: bool,
+    /// Most photos in one conversation; 0 when photos are not taken.
+    #[serde(default)]
+    pub max_photos: u32,
 }
 
 /// `POST /ai/turn`: the conversation so far, in Messages API form.
@@ -251,8 +275,9 @@ pub struct TurnRequest {
     #[serde(default)]
     pub model: String,
     /// `messages`, oldest first; the last is the user's. Content blocks may
-    /// be `text`, `tool_result` (user) and `text`, `thinking`,
-    /// `redacted_thinking`, `tool_use` (assistant, as returned).
+    /// be `text`, `tool_result` and, up to [`AiStatus::max_photos`],
+    /// `image` with base64 JPEG or PNG data (user), and `text`, `thinking`,
+    /// `redacted_thinking`, `tool_use`, `fallback` (assistant, as returned).
     pub messages: Vec<Value>,
     /// Names of FreeBV tools this app can run. Names the server does not
     /// offer are ignored.
@@ -285,6 +310,24 @@ pub struct TurnReply {
     /// What the caller has left afterwards.
     pub allowance_left: u64,
     pub bonus: i64,
+}
+
+/// One line of a `POST /ai/turn/stream` reply. The last line is `done` or
+/// `error`; a reply that ends without either was cut off.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TurnEvent {
+    /// More of the answer's text, to show at once.
+    Text { text: String },
+    /// The whole answer; it replaces the text shown so far.
+    Done(Box<TurnReply>),
+    /// The turn failed; the text shown so far is all there is.
+    Error(ApiError),
+    /// Nothing new; the connection is alive.
+    Ping,
+    /// From a newer server; skip it.
+    #[serde(other)]
+    Other,
 }
 
 /// Why credits changed.
@@ -381,6 +424,22 @@ mod tests {
             ..Default::default()
         };
         assert!(s.validate(|_| true).is_err());
+    }
+
+    #[test]
+    fn events_on_the_wire() {
+        let e = TurnEvent::Error(ApiError::new(crate::ErrorCode::RateLimited, "busy"));
+        let j = serde_json::to_string(&e).unwrap();
+        assert_eq!(
+            j,
+            r#"{"type":"error","code":"rate_limited","message":"busy"}"#
+        );
+        assert_eq!(serde_json::from_str::<TurnEvent>(&j).unwrap(), e);
+        let later = r#"{"type":"from_the_future","x":1}"#;
+        assert_eq!(
+            serde_json::from_str::<TurnEvent>(later).unwrap(),
+            TurnEvent::Other
+        );
     }
 
     #[test]

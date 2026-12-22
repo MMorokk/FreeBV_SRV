@@ -1,5 +1,5 @@
-//! The search index (Tantivy), one document per device, kept in
-//! `<data>/index`. It can always be rebuilt from the database: delete the
+//! The search index (Tantivy), one document per device and one per
+//! community note, kept in `<data>/index`. It can always be rebuilt from the database: delete the
 //! folder and restart.
 
 use std::path::Path;
@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 use freebv_api::device::{Device, FileKind, Visibility};
 use tantivy::collector::TopDocs;
-use tantivy::query::{BooleanQuery, Occur, Query, QueryParser, TermQuery};
+use tantivy::query::{BooleanQuery, BoostQuery, Occur, Query, QueryParser, TermQuery};
 use tantivy::schema::{Field, IndexRecordOption, Schema, Value, STORED, STRING, TEXT};
 use tantivy::{Index, IndexReader, IndexWriter, TantivyDocument, Term};
 
@@ -15,7 +15,7 @@ use crate::extract::Summary;
 
 /// Bump when the schema or what goes into it changes: the index is then
 /// rebuilt on start.
-pub const VERSION: &str = "2";
+pub const VERSION: &str = "3";
 
 #[derive(Debug, thiserror::Error)]
 pub enum SearchError {
@@ -37,6 +37,21 @@ struct Fields {
     parts: Field,
     nets: Field,
     text: Field,
+    // Only on documents of notes. These have none of the fields above but
+    // `id` (their device's), so the two searches never mix.
+    record: Field,
+    board: Field,
+    note: Field,
+    about: Field,
+}
+
+/// A note to index.
+pub struct NoteEntry {
+    pub id: String,
+    /// The board file it is about, in hex.
+    pub board: String,
+    /// Its text and what it is on.
+    pub text: String,
 }
 
 pub struct Search {
@@ -65,6 +80,10 @@ fn schema() -> (Schema, Fields) {
         parts: b.add_text_field("parts", TEXT),
         nets: b.add_text_field("nets", TEXT),
         text: b.add_text_field("text", TEXT),
+        record: b.add_text_field("record", STRING | STORED),
+        board: b.add_text_field("board", STRING),
+        note: b.add_text_field("note", TEXT),
+        about: b.add_text_field("about", TEXT),
     };
     (b.build(), f)
 }
@@ -153,7 +172,25 @@ impl Search {
         Ok(())
     }
 
-    /// Takes a device out. Like [`Self::put`], seen after [`Self::commit`].
+    /// Adds a public device's notes. Call after [`Self::put`], which takes
+    /// the old ones out. Never call it for a device that is not public.
+    pub fn put_notes(&self, d: &Device, notes: &[NoteEntry]) -> Result<(), SearchError> {
+        let id = d.id.to_string();
+        let about = format!("{} {} {} {}", d.name, d.brand, d.model, d.board_number);
+        let w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        for n in notes {
+            let mut doc = TantivyDocument::default();
+            doc.add_text(self.f.id, &id);
+            doc.add_text(self.f.record, &n.id);
+            doc.add_text(self.f.board, &n.board);
+            doc.add_text(self.f.note, &n.text);
+            doc.add_text(self.f.about, &about);
+            w.add_document(doc)?;
+        }
+        Ok(())
+    }
+
+    /// Takes a device and its notes out. Like [`Self::put`], seen after [`Self::commit`].
     pub fn remove(&self, id: &str) -> Result<(), SearchError> {
         let w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         w.delete_term(Term::from_field_text(self.f.id, id));
@@ -220,6 +257,54 @@ impl Search {
             let doc: TantivyDocument = searcher.doc(addr)?;
             if let Some(id) = doc.get_first(self.f.id).and_then(|v| v.as_str()) {
                 out.push((score, id.to_owned()));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Community notes with any word of `q`, best first, as device and note
+    /// ids. Notes on `board` come first, or are the only ones with
+    /// `board_only`.
+    pub fn notes(
+        &self,
+        q: &str,
+        board: Option<&str>,
+        board_only: bool,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>, SearchError> {
+        let words = words(q).join(" ");
+        let on_board = board.map(|b| -> Box<dyn Query> {
+            Box::new(TermQuery::new(
+                Term::from_field_text(self.f.board, b),
+                IndexRecordOption::Basic,
+            ))
+        });
+        let mut parts: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+        match on_board {
+            Some(b) if board_only => parts.push((Occur::Must, b)),
+            Some(b) => parts.push((Occur::Should, Box::new(BoostQuery::new(b, 5.0)))),
+            None if board_only => return Ok(Vec::new()),
+            None => {}
+        }
+        if !words.is_empty() {
+            // Plain words only: no search syntax here.
+            let mut p = QueryParser::for_index(&self.index, vec![self.f.note, self.f.about]);
+            p.set_field_boost(self.f.note, 3.0);
+            parts.push((Occur::Must, p.parse_query_lenient(&words).0));
+        } else if !board_only {
+            return Ok(Vec::new());
+        }
+        let searcher = self.reader.searcher();
+        let top = searcher.search(
+            &BooleanQuery::new(parts),
+            &TopDocs::with_limit(limit).order_by_score(),
+        )?;
+        let mut out = Vec::with_capacity(top.len());
+        for (_, addr) in top {
+            let doc: TantivyDocument = searcher.doc(addr)?;
+            let get = |f| doc.get_first(f).and_then(|v| v.as_str()).map(str::to_owned);
+            if let (Some(d), Some(n)) = (get(self.f.id), get(self.f.record)) {
+                out.push((d, n));
             }
         }
         Ok(out)
@@ -349,6 +434,51 @@ mod tests {
         s.remove(&a.id.to_string()).unwrap();
         s.commit().unwrap();
         assert!(ids("cd3217", None).is_empty());
+    }
+
+    #[test]
+    fn notes_are_found_apart_from_devices() {
+        let s = Search::in_memory().unwrap();
+        let mut d = Device::new("MacBook Pro A2338");
+        d.board_number = "820-02020".into();
+        let n = |id: &str, board: &str, text: &str| NoteEntry {
+            id: id.into(),
+            board: board.into(),
+            text: text.into(),
+        };
+        let put = |notes: &[NoteEntry]| {
+            s.put(&d, Visibility::Public, None, &[], &[]).unwrap();
+            s.put_notes(&d, notes).unwrap();
+            s.commit().unwrap();
+        };
+        put(&[
+            n("n1", "aa", "PP3V3_S5 C7020 shorts to ground"),
+            n("n2", "bb", "U7000 gets hot when C7020 is short"),
+        ]);
+        let ids = |q: &str, b: Option<&str>, only: bool| -> Vec<String> {
+            let v = s.notes(q, b, only, 10).unwrap();
+            v.into_iter().map(|x| x.1).collect()
+        };
+        assert_eq!(ids("pp3v3_s5", None, false), ["n1"]);
+        assert_eq!(ids("hot nonsense", None, false), ["n2"], "any word");
+        assert_eq!(ids("c7020", Some("bb"), false), ["n2", "n1"]);
+        assert_eq!(ids("c7020", Some("aa"), false), ["n1", "n2"]);
+        assert_eq!(ids("c7020", Some("aa"), true), ["n1"]);
+        assert_eq!(ids("", Some("bb"), true), ["n2"]);
+        assert_eq!(ids("820-02020", None, false).len(), 2);
+        assert!(ids("", None, false).is_empty() && ids("x", None, true).is_empty());
+        for q in ["\"", "(", "note:c7020 OR", "*", "visibility:public"] {
+            s.notes(q, None, false, 10).unwrap();
+        }
+        // Device search shows the device once, not its notes.
+        assert_eq!(s.search("a2338", None, &[], 10).unwrap().len(), 1);
+        assert!(s.search("shorts", None, &[], 10).unwrap().is_empty());
+        // Indexing again replaces the notes; removing the device drops them.
+        put(&[n("n1", "aa", "fixed")]);
+        assert!(ids("c7020", None, false).is_empty());
+        s.remove(&d.id.to_string()).unwrap();
+        s.commit().unwrap();
+        assert!(ids("fixed", None, false).is_empty());
     }
 
     #[test]

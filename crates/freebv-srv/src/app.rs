@@ -24,9 +24,6 @@ use crate::{devices, join, routes, storage_move};
 /// Largest JSON request body.
 pub const JSON_LIMIT: usize = 1 << 20;
 
-/// Largest AI turn request: a long conversation with tool results.
-pub const AI_LIMIT: usize = 8 << 20;
-
 /// Everything a request handler can reach.
 #[derive(Clone)]
 pub struct AppState(pub Arc<Inner>);
@@ -389,6 +386,7 @@ pub fn router(state: AppState) -> Router {
         .route("/blobs/missing", post(routes::blobs_missing))
         .route("/devices", get(devices::list).post(devices::create))
         .route("/search", get(devices::search))
+        .route("/search/notes", get(devices::search_notes))
         .route("/sync", get(crate::sync::pull).post(crate::sync::push))
         .route(
             "/devices/{id}",
@@ -481,10 +479,11 @@ pub fn router(state: AppState) -> Router {
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(30),
         ));
-    // An AI turn waits for the model, which can take minutes.
+    // An AI turn waits for the model, which can take minutes. It reads and
+    // limits its own body, after checking who asks.
     let ai = Router::new()
         .route("/ai/turn", post(crate::ai::turn))
-        .layer(DefaultBodyLimit::max(AI_LIMIT))
+        .route("/ai/turn/stream", post(crate::ai::turn_stream))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::GATEWAY_TIMEOUT,
             Duration::from_secs(300),

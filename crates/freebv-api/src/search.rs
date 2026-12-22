@@ -4,7 +4,14 @@
 //!
 //! Words must all match (in any of those places). Only devices the caller
 //! may list are searched: public ones and the caller's own.
+//!
+//! `GET /api/v1/search/notes` ([`NoteQuery`] -> [`NoteResults`]): finds
+//! community notes, the ones published with public devices. Notes people
+//! sync for themselves, and notes of devices that are not public, are never
+//! searched, not even for their owner. Servers that have it list
+//! [`NOTES_FEATURE`] in `ServerInfo::features`.
 
+use freebv_proto::{BlobId, Id, Target};
 use serde::{Deserialize, Serialize};
 
 use crate::device::DeviceSummary;
@@ -51,4 +58,60 @@ pub struct SearchResults {
     /// Files the server has not read yet; they will be searchable soon.
     #[serde(default)]
     pub pending: u32,
+}
+
+/// In `ServerInfo::features` when the server can search notes.
+pub const NOTES_FEATURE: &str = "notes_search";
+
+/// Most notes in one reply.
+pub const MAX_NOTES: u32 = 50;
+
+/// Longest text of a note in a reply, in characters; the rest is left out.
+pub const MAX_NOTE_TEXT: usize = 2000;
+
+/// Looks for notes with any of the words of `q`, best first. A note
+/// matches by its text, its tags and the part, pin or net it is on; the
+/// device's name and board number count a little.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteQuery {
+    #[serde(default)]
+    pub q: String,
+    /// The board file open in the app: its notes come first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<BlobId>,
+    /// Only notes of `board`. `q` may then be empty, for all of them.
+    #[serde(default)]
+    pub board_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// A community note.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NoteHit {
+    pub device: Id,
+    pub device_name: String,
+    #[serde(default)]
+    pub board_number: String,
+    /// The board file the note is about.
+    pub board: BlobId,
+    /// It is the file asked for in [`NoteQuery::board`].
+    #[serde(default)]
+    pub same_board: bool,
+    pub note: Id,
+    pub target: Target,
+    pub text: String,
+    /// Who sent it in; empty when the account is gone.
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub updated_ms: u64,
+    /// How many photos it has.
+    #[serde(default)]
+    pub photos: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct NoteResults {
+    pub notes: Vec<NoteHit>,
 }

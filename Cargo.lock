@@ -1444,8 +1444,8 @@ dependencies = [
 
 [[package]]
 name = "freebv-ai"
-version = "0.1.0-alpha.10"
-source = "git+https://github.com/MMorokk/FreeBV?rev=39e3142a715ffe67bd3c16e8c12774823c7f5748#39e3142a715ffe67bd3c16e8c12774823c7f5748"
+version = "0.1.0-alpha.13"
+source = "git+https://github.com/MMorokk/FreeBV?rev=4bacca7e125204df6efe1baa9d722307086d0bd8#4bacca7e125204df6efe1baa9d722307086d0bd8"
 dependencies = [
  "serde",
  "serde_json",
