@@ -396,6 +396,10 @@ pub struct Db {
 }
 
 fn configure(c: &mut Connection) -> rusqlite::Result<()> {
+    // Transactions take the write lock when they start and wait for it. One
+    // that reads first and asks for it later fails at once with "database
+    // is locked" if anyone wrote in between; busy_timeout doesn't help it.
+    c.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
     c.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
@@ -695,7 +699,8 @@ pub fn add_blob_ref(
 ) -> Result<(), DbError> {
     c.execute(
         "INSERT INTO blob_refs (hash, user_id, private, created) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(hash, user_id) DO UPDATE SET private = excluded.private, staged = 0",
+         ON CONFLICT(hash, user_id) DO UPDATE SET private = excluded.private, staged = 0,
+             created = excluded.created",
         params![hash.as_bytes().as_slice(), user, private as i64, now()],
     )?;
     Ok(())
@@ -1544,9 +1549,14 @@ pub fn queue_extracts(
             .map(|(_, e)| e.to_ascii_lowercase())
             .filter(|e| e.len() <= 8 && e.bytes().all(|b| b.is_ascii_alphanumeric()))
             .unwrap_or_default();
+        // A file that could not be read is tried again when it is listed as
+        // something else: the kind or the name's ending may have been wrong.
         c.execute(
-            "INSERT OR IGNORE INTO extracts (hash, kind, ext, state, updated)
-             VALUES (?1, ?2, ?3, 'pending', ?4)",
+            "INSERT INTO extracts (hash, kind, ext, state, updated)
+             VALUES (?1, ?2, ?3, 'pending', ?4)
+             ON CONFLICT(hash) DO UPDATE SET kind = ?2, ext = ?3, state = 'pending',
+                 error = NULL, updated = ?4
+             WHERE state = 'failed' AND (kind != ?2 OR ext != ?3)",
             params![f.blob.as_bytes().as_slice(), kind.as_str(), ext, now()],
         )?;
     }
@@ -1701,7 +1711,7 @@ pub struct RecordRow {
 /// Bytes the user's synced records take.
 pub fn records_used(c: &Connection, owner: &str) -> Result<u64, DbError> {
     let n: i64 = c.query_row(
-        "SELECT COALESCE(SUM(length(body)), 0) FROM records WHERE owner_id = ?1",
+        "SELECT COALESCE(SUM(octet_length(body)), 0) FROM records WHERE owner_id = ?1",
         [owner],
         |r| r.get(0),
     )?;

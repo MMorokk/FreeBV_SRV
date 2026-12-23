@@ -84,6 +84,20 @@ pub fn target_config(t: &StorageTarget, data_dir: &Path) -> Result<StorageConfig
     })
 }
 
+/// Both name the same place. A folder from the config file may be written
+/// relative to where the server was started.
+fn same_place(a: &StorageConfig, b: &StorageConfig) -> bool {
+    match (a, b) {
+        (StorageConfig::Local { path: a }, StorageConfig::Local { path: b }) => {
+            match (std::path::absolute(a), std::path::absolute(b)) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => a == b,
+            }
+        }
+        _ => a.info() == b.info(),
+    }
+}
+
 /// How long a check may take. Well under the 30 s request limit: an
 /// unreachable host can otherwise keep the store's retries going.
 const CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -129,10 +143,9 @@ async fn check_store_inner(store: &dyn ObjectStore) -> Result<(), String> {
 fn short(e: &object_store::Error) -> String {
     let s = e.to_string();
     let s = s.lines().next().unwrap_or("").to_owned();
-    if s.len() > 300 {
-        format!("{}…", &s[..300])
-    } else {
-        s
+    match s.char_indices().nth(300) {
+        Some((at, _)) => format!("{}…", &s[..at]),
+        None => s,
     }
 }
 
@@ -189,7 +202,7 @@ pub async fn start(
         .unwrap_or_else(|e| e.into_inner())
         .0
         .clone();
-    if current.info() == cfg.info() {
+    if same_place(&current, &cfg) {
         return Err(AppError::bad("the files are already there"));
     }
     let store = build_store(&cfg).map_err(|e| AppError::bad(format!("can't use it: {e}")))?;
@@ -430,4 +443,34 @@ async fn copy_verified(
         )));
     }
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_relative_folder_is_the_same_place() {
+        let data = Path::new("data");
+        let now = StorageConfig::Local {
+            path: data.join("blobs"),
+        };
+        let to = |folder: &str| {
+            let t = StorageTarget::Local {
+                folder: folder.into(),
+            };
+            target_config(&t, data).unwrap()
+        };
+        assert!(same_place(&now, &to("blobs")));
+        assert!(!same_place(&now, &to("blobs2")));
+    }
+
+    #[test]
+    fn long_errors_are_cut_between_letters() {
+        let e = object_store::Error::Generic {
+            store: "S3",
+            source: "ошибка ".repeat(100).into(),
+        };
+        assert!(short(&e).ends_with('…'));
+    }
 }

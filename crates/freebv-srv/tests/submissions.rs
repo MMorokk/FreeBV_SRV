@@ -756,3 +756,33 @@ async fn a_removed_community_note_is_not_found() {
     let direct = t.state.search.notes("c7020", None, false, 10).unwrap();
     assert!(direct.is_empty());
 }
+
+/// Someone who may only submit can still open the files they sent, also on
+/// a public server that is closed to people who are not signed in.
+#[tokio::test]
+async fn guests_can_open_their_own_files() {
+    let s = setup().await;
+    let t = &s.t;
+    set(
+        t,
+        &s.admin,
+        json!({"guest_submissions": true, "join_mode": "public_open", "anonymous_read": false}),
+    )
+    .await;
+    let r = guest(t).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json());
+    let g = r.json()["token"].as_str().unwrap().to_owned();
+    for f in [BOARD, PDF] {
+        stage_ok(t, &g, f).await;
+    }
+    let sub = submit_ok(t, &g, &request(Vec::new())).await;
+    let path = format!("/blobs/{}?submission={}", BlobHash::of(BOARD), sub.id);
+    assert_eq!(t.get(&path, Some(&g)).await.body, BOARD);
+    // Nobody else, and nothing without naming the submission.
+    let other = guest(t).await.json()["token"].as_str().unwrap().to_owned();
+    for tok in [Some(other.as_str()), None] {
+        assert_eq!(t.get(&path, tok).await.status, StatusCode::NOT_FOUND);
+    }
+    let bare = format!("/blobs/{}", BlobHash::of(BOARD));
+    assert_eq!(t.get(&bare, Some(&g)).await.status, StatusCode::NOT_FOUND);
+}

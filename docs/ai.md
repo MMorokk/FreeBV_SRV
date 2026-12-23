@@ -65,7 +65,9 @@ at once.
 
 Anthropic's own rate limits and your Console spending limit still apply on
 top; if Anthropic refuses a request, members see that the AI service is
-busy or that the server's key isn't working, and nothing is charged.
+busy or that the server's key isn't working, and nothing is charged. An
+answer that breaks off half way costs the member nothing either, but
+Anthropic bills what was written, so the server's monthly budget counts it.
 
 ## Rewards
 

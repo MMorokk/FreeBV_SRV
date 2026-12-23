@@ -437,3 +437,40 @@ async fn an_upload_that_stalls_is_dropped() {
         .expect("gives up");
     assert!(r.unwrap().is_err());
 }
+
+/// The last person who can manage users can't take that right from their
+/// own role, just as they can't give up the role.
+#[tokio::test]
+async fn editing_a_role_never_leaves_the_server_without_an_admin() {
+    let t = T::new();
+    let admin = t.setup_admin().await;
+    let all = freebv_api::perm::builtin::ALL;
+    assert_eq!(
+        put_role(&t, &admin, "boss", all).await.status,
+        StatusCode::OK
+    );
+    let (_, boss) = t.user(&admin, "boss1", "boss").await;
+    t.enable_2fa(&boss).await;
+    let users = t.get("/admin/users", Some(&boss)).await.json();
+    let id = (users.as_array().unwrap().iter())
+        .find(|u| u["username"] == "admin")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r = t
+        .call(
+            Method::PATCH,
+            &format!("/admin/users/{id}"),
+            Some(&boss),
+            Some(json!({"role": "reader"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+    let r = put_role(&t, &boss, "boss", &["content.read"]).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{:?}", r.json());
+    assert_eq!(
+        t.get("/admin/users", Some(&boss)).await.status,
+        StatusCode::OK
+    );
+}

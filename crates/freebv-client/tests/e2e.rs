@@ -499,3 +499,39 @@ fn endless_replies_are_cut_off() {
         .expect("gives up");
     assert_eq!(r, (true, true));
 }
+
+/// The server answers "too big" while the file is still being sent.
+#[test]
+fn a_big_upload_over_the_limit_says_why() {
+    let s = start();
+    let mut settings = freebv_srv::db::settings(&s.state.db.conn().unwrap()).unwrap();
+    settings.private_files_quota = 1 << 20;
+    freebv_srv::db::set_settings(&s.state.db.conn().unwrap(), &settings).unwrap();
+    let p = probe(&s.addr).unwrap();
+    let mut c = Client::new(&s.addr, Trust::Pinned(p.fingerprint)).unwrap();
+    c.setup(&s.setup_token, "morok", "correct horse battery")
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("scan.pdf");
+    // Not compressible, so all of it would have to be sent.
+    let mut x = 1u64;
+    let data: Vec<u8> = (0..4 << 20)
+        .flat_map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x.to_le_bytes()
+        })
+        .collect();
+    std::fs::write(&src, data).unwrap();
+    for _ in 0..5 {
+        let e = c.upload_file(&src, true).unwrap_err();
+        assert_eq!(
+            e.code(),
+            Some(freebv_api::ErrorCode::QuotaExceeded),
+            "{e:?}"
+        );
+    }
+    // The connection is still good afterwards.
+    c.me().unwrap();
+}
