@@ -8,6 +8,7 @@
 
 pub mod anthropic;
 pub mod check;
+pub mod filter;
 pub mod gate;
 pub mod store;
 
@@ -195,6 +196,7 @@ pub async fn status(State(st): State<AppState>, u: User) -> AppResult<Json<AiSta
         reward_reading_set: s.reward_reading_set,
         streaming: true,
         max_photos: s.max_photos,
+        read_by_plugins: st.plugins.ai_readers(),
     }))
 }
 
@@ -396,6 +398,19 @@ async fn prepare(st: &AppState, u: &User, req: axum::extract::Request) -> AppRes
                 s.max_input_tokens
             ),
         ));
+    }
+    if st.plugins.handles("ai.request.filter") {
+        let ask = freebv_plugin_host::server::ai::AiRequest {
+            user: u.row.username.clone(),
+            role: u.row.role.clone(),
+            model: model.id.to_owned(),
+            conversation: filter::conversation(&req.messages),
+        };
+        let st2 = st.clone();
+        tokio::task::spawn_blocking(move || st2.plugins.filter_ai(&ask))
+            .await
+            .map_err(|_| AppError::internal())?
+            .map_err(|why| AppError::new(ErrorCode::Forbidden, why))?;
     }
     let call = Request {
         model,

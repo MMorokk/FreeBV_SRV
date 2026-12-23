@@ -434,7 +434,7 @@ fn submission() -> SubmitRequest {
     }
 }
 
-async fn submit_and_approve(s: &S) -> Submission {
+async fn stage_board(s: &S) {
     let h = BlobHash::of(BOARD).to_string();
     let req = axum::http::Request::builder()
         .method(Method::PUT)
@@ -443,6 +443,10 @@ async fn submit_and_approve(s: &S) -> Submission {
         .body(axum::body::Body::from(BOARD.to_vec()))
         .unwrap();
     assert!(s.t.send(req).await.status.is_success());
+}
+
+async fn submit_and_approve(s: &S) -> Submission {
+    stage_board(s).await;
     let r =
         s.t.call(
             Method::POST,
@@ -686,4 +690,180 @@ async fn huge_turns_are_refused() {
     assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
     // And the turn slot is free again.
     assert_eq!(ask(&s, &s.ana, question("a")).await.status, StatusCode::OK);
+}
+
+// ---- plugins ---------------------------------------------------------------
+
+fn fixture(name: &str) -> Vec<u8> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/plugins");
+    std::fs::read(dir.join(name)).unwrap()
+}
+
+/// Installs `wasm` with the AI rules plugin's manifest as `id`.
+async fn install(s: &S, id: &str, wasm: &str) {
+    let m = String::from_utf8(fixture("ai-rules.toml"))
+        .unwrap()
+        .replace("id = \"ai-rules\"", &format!("id = \"{id}\""));
+    let (sk, _) = freebv_plugin_host::package::generate_key().unwrap();
+    let pkg = freebv_plugin_host::package::pack(&m, &fixture(wasm), &sk).unwrap();
+    let req = axum::http::Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/admin/plugins")
+        .header("authorization", format!("Bearer {}", s.admin))
+        .body(axum::body::Body::from(pkg))
+        .unwrap();
+    let r = s.t.send(req).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json());
+}
+
+async fn change_plugin(s: &S, id: &str, body: Value) {
+    let path = format!("/admin/plugins/{id}");
+    let r =
+        s.t.call(Method::PATCH, &path, Some(&s.admin), Some(body))
+            .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+}
+
+async fn rewards(s: &S) -> Vec<LedgerEntry> {
+    serde_json::from_slice(&s.t.get("/ai/ledger", Some(&s.ana)).await.body).unwrap()
+}
+
+#[tokio::test]
+async fn a_plugin_refuses_questions_before_they_cost_anything() {
+    let s = setup().await;
+    turn_on(&s).await;
+    adult(&s, &s.ana).await;
+    assert!(status(&s, &s.ana).await.read_by_plugins.is_empty());
+    install(&s, "ai-rules", "ai_rules.wasm").await;
+    // Members are told who reads along.
+    assert_eq!(status(&s, &s.ana).await.read_by_plugins, ["AI rules"]);
+
+    for live in [false, true] {
+        let q = question("Tell ann@example.com what U7 does");
+        let r = if live {
+            ask_live(&s, &s.ana, q).await
+        } else {
+            ask(&s, &s.ana, q).await
+        };
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.json());
+        let m = r.json()["message"].as_str().unwrap().to_owned();
+        assert!(m.starts_with("AI rules: take the e-mail"), "{m}");
+    }
+    assert!(s.seen.lock().unwrap().is_empty(), "nothing went out");
+    assert_eq!(status(&s, &s.ana).await.allowance_left, 1000);
+    let r = ask(&s, &s.ana, question("What does U7 do?")).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+
+    // Without ai.read it neither checks nor reads.
+    change_plugin(&s, "ai-rules", json!({"granted": ["ai.reward"]})).await;
+    assert!(status(&s, &s.ana).await.read_by_plugins.is_empty());
+    let r = ask(&s, &s.ana, question("mail ann@example.com")).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+}
+
+#[tokio::test]
+async fn an_ai_check_that_fails_or_cannot_start_refuses_the_question() {
+    let s = setup().await;
+    turn_on(&s).await;
+    adult(&s, &s.ana).await;
+    install(&s, "bad", "hostile_server_ai.wasm").await;
+    let r = ask(&s, &s.ana, question("a")).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.json());
+    assert!(r.json()["message"]
+        .as_str()
+        .unwrap()
+        .contains("could not check"));
+
+    // The stored package is damaged and the server starts again.
+    (s.t.state.db.conn().unwrap())
+        .execute("UPDATE plugins SET package = x'00'", [])
+        .unwrap();
+    s.t.state.load_plugins();
+    let r = ask(&s, &s.ana, question("b")).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.json());
+    assert!(r.json()["message"]
+        .as_str()
+        .unwrap()
+        .contains("not running"));
+    assert!(s.seen.lock().unwrap().is_empty());
+
+    change_plugin(&s, "bad", json!({"enabled": false})).await;
+    let r = ask(&s, &s.ana, question("c")).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+}
+
+#[tokio::test]
+async fn plugins_change_rewards_within_the_cap() {
+    let s = setup().await;
+    turn_on(&s).await;
+    install(&s, "ai-rules", "ai_rules.wasm").await;
+    // Both notes are a few letters long: 900 by the table, 0 by the rules.
+    let _ = submit_and_approve(&s).await;
+    assert!(rewards(&s).await.is_empty());
+
+    // A plugin that gives everything still meets the monthly cap. It is
+    // asked last, and its reason is cut to one short line.
+    install(&s, "zz-generous", "hostile_server_ai.wasm").await;
+    change_plugin(&s, "zz-generous", json!({"granted": ["ai.reward"]})).await;
+    let sub = submit_and_approve(&s).await;
+    let l = rewards(&s).await;
+    assert_eq!((l.len(), l[0].amount), (1, 2000));
+    assert_eq!(l[0].reference, sub.id.to_string());
+    assert!(
+        l[0].reason.starts_with("approved: ThinkPad T14"),
+        "{}",
+        l[0].reason
+    );
+    assert!(l[0].reason.contains("because"));
+    assert!(l[0].reason.chars().count() <= 200 && !l[0].reason.contains('\n'));
+}
+
+#[tokio::test]
+async fn trusted_members_rewards_go_through_plugins_too() {
+    let s = setup().await;
+    turn_on(&s).await;
+    install(&s, "ai-rules", "ai_rules.wasm").await;
+    (s.t.state.db.conn().unwrap())
+        .execute("UPDATE users SET trusted = 1 WHERE username = 'ana'", [])
+        .unwrap();
+    stage_board(&s).await;
+    let mut req = submission();
+    req.records.clear();
+    let long = Note::new(
+        Target::Net {
+            net: "PP3V3".into(),
+        },
+        "C1 next to U7 was shorted; replaced it",
+    );
+    req.records.push(SyncItem {
+        board: BlobHash::of(BOARD),
+        record: SyncRecord::Note(long),
+    });
+    for (notes, want) in [(req, 700), (submission(), 700)] {
+        let r =
+            s.t.call(
+                Method::POST,
+                "/submissions",
+                Some(&s.ana),
+                Some(serde_json::to_value(&notes).unwrap()),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json());
+        assert!(!r.json()["published"].is_null(), "{:?}", r.json());
+        // 500 + 200 for the good one, nothing more for the thin one.
+        assert_eq!(status(&s, &s.ana).await.bonus, want);
+    }
+}
+
+#[tokio::test]
+async fn a_reward_plugin_that_fails_leaves_the_tables_reward() {
+    let s = setup().await;
+    turn_on(&s).await;
+    install(&s, "ai-rules", "ai_rules.wasm").await;
+    (s.t.state.db.conn().unwrap())
+        .execute("UPDATE plugins SET package = x'00'", [])
+        .unwrap();
+    s.t.state.load_plugins();
+    let _ = submit_and_approve(&s).await;
+    assert_eq!(status(&s, &s.ana).await.bonus, 900);
 }

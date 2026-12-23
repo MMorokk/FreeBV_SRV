@@ -89,6 +89,23 @@ taken back after it was spent.
 
 Rewards are only granted while AI help is on.
 
+A server plugin can set its own reward rules (`ai.reward`, see
+[plugins.md](plugins.md)). It starts from the table above, and the monthly
+cap still holds. If it fails, the table's amount is given.
+
+## Extra checks by plugins
+
+A server plugin with `ai.read` can check each question before it goes to
+Anthropic and refuse it with a reason (`ai.request.filter`). A refused
+question costs nothing. If the plugin fails or can't start, questions are
+refused until you fix it or turn it off.
+
+Such a plugin reads the text of members' conversations, and can keep it in
+its own data or write it to its log, also when "Keep conversations" is off.
+So `/ai` names these plugins, for apps to show to members, and `/info`
+lists `ai.read` among the plugin's permissions. Plugins never get photos or
+the server's AI key.
+
 ## What the server sends, and what it won't
 
 The server is a FreeBV feature, not a general Claude gateway. For every

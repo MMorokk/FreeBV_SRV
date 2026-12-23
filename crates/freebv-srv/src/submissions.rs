@@ -16,6 +16,7 @@ use freebv_api::sync::{SyncItem, SyncRecord};
 use freebv_api::{BlobHash, ErrorCode};
 use rusqlite::Connection;
 
+use crate::ai::store::Quote;
 use crate::app::{AppState, MaybeUser, User};
 use crate::db::{self, DbError, DeviceRow};
 use crate::devices::{can_delete, can_see, load, parse_id, reader};
@@ -276,6 +277,66 @@ async fn load_sub(st: &AppState, u: &User, id: &str) -> AppResult<SubRow> {
         .ok_or_else(AppError::not_found)
 }
 
+/// Bytes of a submission's files as stored; the sender's own numbers mean
+/// nothing yet.
+async fn stored_size(st: &AppState, req: &SubmitRequest) -> AppResult<u64> {
+    let hashes: Vec<BlobHash> = req.device.files.iter().map(|f| f.blob).collect();
+    Ok(st
+        .db
+        .run(move |c| {
+            let mut n = 0u64;
+            for h in &hashes {
+                n = n.saturating_add(db::blob(c, h)?.map_or(0, |b| b.size));
+            }
+            Ok(n)
+        })
+        .await?)
+}
+
+/// What plugins say a submission earns in AI credits, if any has a say.
+/// Asked before the approval's transaction: a plugin may write to its own
+/// store, which would wait for that transaction to end.
+async fn plugin_reward(
+    st: &AppState,
+    sub_id: &str,
+    submitter: &str,
+    req: &SubmitRequest,
+) -> AppResult<Option<Quote>> {
+    if !st.plugins.handles("ai.reward") {
+        return Ok(None);
+    }
+    let settings = st.db.run(|c| crate::ai::store::settings(c)).await?;
+    if !settings.enabled {
+        return Ok(None);
+    }
+    let live = || req.records.iter().filter(|i| !i.record.is_deleted());
+    let notes: Vec<_> = live()
+        .filter_map(|i| match &i.record {
+            SyncRecord::Note(n) => Some(n.text.chars().count() as u64),
+            _ => None,
+        })
+        .collect();
+    let r = freebv_plugin_host::server::ai::RewardRequest {
+        submission: sub_id.to_owned(),
+        name: req.device.name.clone(),
+        submitter: submitter.to_owned(),
+        existing_device: req.target.is_some(),
+        files: req.device.files.len() as u32,
+        notes: notes.len() as u32,
+        note_chars: notes.iter().sum(),
+        reading_sets: live()
+            .filter(|i| matches!(i.record, SyncRecord::Set(_)))
+            .count() as u32,
+        size: stored_size(st, req).await?,
+        credits: crate::ai::store::reward_for(req, &settings),
+    };
+    let st2 = st.clone();
+    let (credits, why) = tokio::task::spawn_blocking(move || st2.plugins.reward(r))
+        .await
+        .map_err(|_| AppError::internal())?;
+    Ok(Some(Quote { credits, why }))
+}
+
 /// What the server's plugins say about a submission, by plugin id.
 async fn plugin_review(
     st: &AppState,
@@ -286,18 +347,7 @@ async fn plugin_review(
     if !st.plugins.handles("submission.review") {
         return Ok(Vec::new());
     }
-    // Sizes as stored; the sender's own numbers mean nothing yet.
-    let hashes: Vec<BlobHash> = req.device.files.iter().map(|f| f.blob).collect();
-    let size = st
-        .db
-        .run(move |c| {
-            let mut n = 0u64;
-            for h in &hashes {
-                n = n.saturating_add(db::blob(c, h)?.map_or(0, |b| b.size));
-            }
-            Ok(n)
-        })
-        .await?;
+    let size = stored_size(st, req).await?;
     let s = freebv_plugin_host::server::wit::Submission {
         id: sub_id.to_owned(),
         name: req.device.name.clone(),
@@ -325,6 +375,12 @@ pub async fn create(
     let guest = u.row.role == freebv_api::perm::roles::GUEST;
     let sub_id = Id::new().to_string();
     let notes = plugin_review(&st, &me, &sub_id, &req).await?;
+    let at_once = trusted && notes.is_empty();
+    let quote = if at_once {
+        plugin_reward(&st, &sub_id, &me.name, &req).await?
+    } else {
+        None
+    };
     let saved = st
         .db
         .run(move |c| {
@@ -357,10 +413,9 @@ pub async fn create(
             for (plugin, note) in &notes {
                 crate::plugins::store::add_note(&tx, &sub_id, plugin, note)?;
             }
-            if trusted && notes.is_empty() {
-                if let Err(e) =
-                    approve_in(&tx, &sub_id, &me, "published directly (trusted)", &bodies)?
-                {
+            if at_once {
+                let said = "published directly (trusted)";
+                if let Err(e) = approve_in(&tx, &sub_id, &me, said, &bodies, quote.as_ref())? {
                     return Ok(Err(e));
                 }
             }
@@ -535,6 +590,15 @@ pub async fn review(
     }
     let row = load_sub(&st, &u, &id).await?;
     let me = who(&u);
+    let quote = if r.action == ReviewAction::Approve
+        && row.state == SubmissionState::Pending
+        && row.submitter_id.is_some()
+    {
+        plugin_reward(&st, &row.id, &row.submitter, &row.req).await?
+    } else {
+        None
+    };
+    let quoted = quote.is_some().then_some(row.updated);
     let sub_id = row.id;
     let saved = st
         .db
@@ -543,7 +607,12 @@ pub async fn review(
             let Some(cur) = sdb::get(&tx, &sub_id)? else {
                 return Ok(Err(Refuse::NotFound));
             };
-            if r.updated.is_some_and(|seen| seen != cur.updated) {
+            // Also when it changed after plugins looked at it.
+            if [r.updated, quoted]
+                .iter()
+                .flatten()
+                .any(|seen| *seen != cur.updated)
+            {
                 return Ok(Err(Refuse::Changed));
             }
             let res = match (r.action, cur.state) {
@@ -555,7 +624,7 @@ pub async fn review(
                         .map(|i| crate::sync::check(i.clone()).map(|x| x.body))
                         .collect::<Result<Vec<_>, _>>();
                     match bodies {
-                        Ok(b) => approve_in(&tx, &sub_id, &me, &r.message, &b)?,
+                        Ok(b) => approve_in(&tx, &sub_id, &me, &r.message, &b, quote.as_ref())?,
                         Err(_) => Err(Refuse::Bad("a note or reading is no longer valid".into())),
                     }
                 }
@@ -640,6 +709,7 @@ fn approve_in(
     reviewer: &UserInfo,
     message: &str,
     bodies: &[String],
+    quote: Option<&Quote>,
 ) -> Result<Result<(), Refuse>, DbError> {
     let Some(sub) = sdb::get(c, sub_id)? else {
         return Ok(Err(Refuse::NotFound));
@@ -728,7 +798,7 @@ fn approve_in(
     if let Some(a) = author {
         sdb::credit(c, &dev_id, a)?;
         sdb::add_bonus(c, a, settings.submission_bonus)?;
-        crate::ai::store::reward(c, a, sub_id, &sub.req, &sub.name, &reviewer.id)?;
+        crate::ai::store::reward(c, a, sub_id, &sub.req, &sub.name, &reviewer.id, quote)?;
     }
     sdb::decide(
         c,

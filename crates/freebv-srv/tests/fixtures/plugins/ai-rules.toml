@@ -1,0 +1,11 @@
+id = "ai-rules"
+name = "AI rules"
+version = "0.1.0"
+publisher = "FreeBV examples"
+licence = "MIT OR Apache-2.0"
+source = "https://github.com/MMorokk/FreeBV"
+description = "Example server plugin for shared AI help: no credits for very short notes, double for reading sets, and no e-mail addresses in questions."
+kind = "server"
+api = "0.1"
+wasm = "ai_rules.wasm"
+permissions = ["ai.reward", "ai.read"]

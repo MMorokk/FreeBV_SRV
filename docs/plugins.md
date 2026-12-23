@@ -23,6 +23,8 @@ database. Each call sees one item and has 64 MiB of memory and 2 seconds.
 | `upload.validate` | `upload.read` | size, visibility, the uploader's role, the first 1 MiB | refuse the file with a reason |
 | `submission.review` | `submission.read` | name, sender, how many files and records | refuse it, or leave a note for moderators |
 | `search.index` | `search.read` | the part, value and net names already found in a file | add search words |
+| `ai.reward` | `ai.reward` | an approved submission: name, sender, counts of files, notes and reading sets, length of the notes, credits so far | give other credits, within the monthly cap |
+| `ai.request.filter` | `ai.read` | the member, their role, the model, the text of the conversation | refuse the question with a reason |
 
 A plugin may also keep up to 8 MiB of its own data (`server.kv`).
 
@@ -36,6 +38,10 @@ A plugin may also keep up to 8 MiB of its own data (`server.kv`).
   check that did not finish never lets a file through. The same goes
   for an enabled plugin that can't start. After three failures in a row the
   plugin list shows an error, but the check stays on until you turn it off. Each plugin's log is under **Log**.
+
+- AI questions are treated the same way: if a check fails or can't start,
+  the question is refused. If a reward plugin fails, the submission earns
+  what your reward table says. See [ai.md](ai.md).
 
 ## App plugins
 
