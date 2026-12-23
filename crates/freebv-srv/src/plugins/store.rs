@@ -175,7 +175,7 @@ impl Kv for DbKv {
         let tx = c.transaction().map_err(err)?;
         let used: i64 = tx
             .query_row(
-                "SELECT COALESCE(SUM(length(key) + length(value)), 0) FROM plugin_kv
+                "SELECT COALESCE(SUM(octet_length(key) + octet_length(value)), 0) FROM plugin_kv
                  WHERE plugin = ?1 AND key != ?2",
                 params![self.plugin, key],
                 |r| r.get(0),

@@ -1,8 +1,8 @@
 //! Background work that must not slow an upload down.
 
-use crate::db::{self, Db, DbError};
+use crate::db::{self, BlobRow, Db, DbError};
 use crate::search::NoteEntry;
-use crate::storage::{Storage, StorageError};
+use crate::storage::{BlobStream, Storage, StorageError};
 use freebv_api::blob::Encoding;
 use freebv_api::device::Visibility;
 use freebv_api::sync::SyncRecord;
@@ -15,6 +15,30 @@ pub enum JobError {
     Storage(#[from] StorageError),
     #[error(transparent)]
     Search(#[from] crate::search::SearchError),
+}
+
+/// Opens a stored blob, given its database row. The compressor may switch a
+/// file to its packed copy after `row` was read and delete the other one;
+/// the row is then read again. Returns the row that matches the stream.
+pub async fn open_blob(
+    db: &Db,
+    storage: &Storage,
+    mut row: BlobRow,
+) -> Result<(BlobRow, BlobStream), StorageError> {
+    loop {
+        match storage.get(&row.hash, row.encoding).await {
+            Err(StorageError::NotFound) => {
+                let h = row.hash;
+                let now = db.run(move |c| db::blob(c, &h)).await;
+                match now.map_err(|e| StorageError::Io(std::io::Error::other(e)))? {
+                    // Packing happens once, so this ends.
+                    Some(r) if r.encoding != row.encoding => row = r,
+                    _ => return Err(StorageError::NotFound),
+                }
+            }
+            r => return r.map(|s| (row, s)),
+        }
+    }
 }
 
 /// Tries zstd on up to `batch` blobs that haven't been tried yet. Returns how
@@ -41,7 +65,14 @@ pub async fn compress_pending(db: &Db, storage: &Storage, batch: usize) -> Resul
             db.run(move |c| db::set_compressed(c, &h, None)).await?;
             continue;
         }
-        let packed = storage.try_compress(&b.hash, b.size).await?;
+        let packed = match storage.try_compress(&b.hash, b.size).await {
+            // Leave it, or it would keep every later file from its turn.
+            Err(StorageError::NotFound) => {
+                tracing::error!("file {} is missing from the storage", b.hash);
+                None
+            }
+            r => r?,
+        };
         let h = b.hash;
         db.run(move |c| db::set_compressed(c, &h, packed)).await?;
         if packed.is_some() {
@@ -70,19 +101,27 @@ pub async fn index_pending(st: &crate::app::AppState, batch: usize) -> Result<us
                 None => Err("file is gone".into()),
                 Some(r) if r.size > extract::MAX_INPUT => Err("file too large to read".into()),
                 Some(r) => {
-                    let stream = st.storage.get(&hash, r.encoding).await?;
-                    let stored: Vec<u8> = stream
-                        .try_fold(
-                            Vec::with_capacity(r.stored_size as usize),
-                            |mut v, b| async move {
-                                v.extend_from_slice(&b);
-                                Ok(v)
-                            },
-                        )
-                        .await?;
-                    let data = match r.encoding {
-                        Encoding::Identity => Ok(stored),
-                        Encoding::Zstd => unpack(&stored, r.size),
+                    let data = match open_blob(&st.db, &st.storage, r).await {
+                        Ok((r, stream)) => {
+                            let stored: Vec<u8> = stream
+                                .try_fold(
+                                    Vec::with_capacity(r.stored_size as usize),
+                                    |mut v, b| async move {
+                                        v.extend_from_slice(&b);
+                                        Ok(v)
+                                    },
+                                )
+                                .await?;
+                            match r.encoding {
+                                Encoding::Identity => Ok(stored),
+                                Encoding::Zstd => unpack(&stored, r.size),
+                            }
+                        }
+                        // It won't come back by waiting; go on with the rest.
+                        Err(StorageError::NotFound) => {
+                            Err("the file is missing from the server's storage".into())
+                        }
+                        Err(e) => return Err(e.into()),
                     };
                     match data {
                         Ok(d) => extract::run(&exe, kind, &ext, d)

@@ -140,6 +140,9 @@ impl Verified {
     }
 }
 
+/// A stored blob being read.
+pub type BlobStream = BoxStream<'static, Result<Bytes, StorageError>>;
+
 /// The blob store.
 ///
 /// While files are being moved to a new place, every write and delete also
@@ -413,11 +416,7 @@ impl Storage {
     }
 
     /// Streams a blob exactly as stored.
-    pub async fn get(
-        &self,
-        hash: &BlobHash,
-        enc: Encoding,
-    ) -> Result<BoxStream<'static, Result<Bytes, StorageError>>, StorageError> {
+    pub async fn get(&self, hash: &BlobHash, enc: Encoding) -> Result<BlobStream, StorageError> {
         match self.primary().get(&key(hash, enc)).await {
             Ok(r) => Ok(r
                 .into_stream()

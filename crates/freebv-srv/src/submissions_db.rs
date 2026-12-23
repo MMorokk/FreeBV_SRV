@@ -263,11 +263,12 @@ pub fn check(c: &Connection, hash: &BlobHash) -> Result<Option<(String, String)>
 // ---- staged files -------------------------------------------------------
 
 /// Gives `user` a staged reference to a blob, unless they already have one
-/// of any kind.
+/// of any kind; that one counts as new again.
 pub fn add_staged_ref(c: &Connection, hash: &BlobHash, user: &str) -> Result<(), DbError> {
     c.execute(
-        "INSERT OR IGNORE INTO blob_refs (hash, user_id, private, created, staged)
-         VALUES (?1, ?2, 0, ?3, 1)",
+        "INSERT INTO blob_refs (hash, user_id, private, created, staged)
+         VALUES (?1, ?2, 0, ?3, 1)
+         ON CONFLICT(hash, user_id) DO UPDATE SET created = excluded.created",
         params![hash.as_bytes().as_slice(), user, now()],
     )?;
     Ok(())
@@ -296,16 +297,30 @@ pub fn staged_used_by_guests(c: &Connection) -> Result<u64, DbError> {
     Ok(n as u64)
 }
 
-/// Drops a user's staged references that no open submission of theirs
-/// still names.
-pub fn drop_unused_staged(c: &Connection, user: &str) -> Result<(), DbError> {
-    c.execute(
-        "DELETE FROM blob_refs WHERE user_id = ?1 AND staged = 1 AND hash NOT IN (
-             SELECT f.hash FROM submission_files f
-             JOIN submissions s ON s.id = f.submission_id
-             WHERE s.submitter = ?1 AND s.state IN ('pending', 'changes_requested'))",
-        [user],
-    )?;
+/// The files and photos a submission names.
+pub fn files_of(c: &Connection, id: &str) -> Result<Vec<Vec<u8>>, DbError> {
+    let mut st = c.prepare("SELECT hash FROM submission_files WHERE submission_id = ?1")?;
+    let v = st
+        .query_map([id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(v)
+}
+
+/// Drops a user's staged references to `files` (see [`files_of`]) that no
+/// open submission of theirs names any more. Their other staged files stay:
+/// those may be on their way into a submission not sent yet.
+pub fn drop_unused_staged(c: &Connection, user: &str, files: &[Vec<u8>]) -> Result<(), DbError> {
+    for h in files {
+        c.execute(
+            "DELETE FROM blob_refs WHERE user_id = ?1 AND hash = ?2 AND staged = 1
+               AND NOT EXISTS (
+                 SELECT 1 FROM submission_files f
+                 JOIN submissions s ON s.id = f.submission_id
+                 WHERE f.hash = ?2 AND s.submitter = ?1
+                   AND s.state IN ('pending', 'changes_requested'))",
+            params![user, h],
+        )?;
+    }
     Ok(())
 }
 

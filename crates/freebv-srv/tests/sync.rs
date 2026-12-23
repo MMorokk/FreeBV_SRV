@@ -359,3 +359,22 @@ async fn plugin_data_on_notes_is_kept_and_capped() {
     let (got, _) = pull_all(&t, &a, 0).await;
     assert_eq!(got[0].record, SyncRecord::Note(n));
 }
+
+/// Sizes are bytes everywhere: notes in Cyrillic take two bytes a letter.
+#[tokio::test]
+async fn notes_in_other_alphabets_are_counted_right() {
+    let t = T::new();
+    let admin = t.setup_admin().await;
+    let (_, a) = t.user(&admin, "ana", "reader").await;
+    let body = |n: &Note| serde_json::to_string(n).unwrap().len() as u64;
+    let mut n = note(&"Замінив конденсатор. ".repeat(100));
+    let p = push_ok(&t, &a, vec![item(SyncRecord::Note(n.clone()))]).await;
+    assert_eq!(p.used, body(&n));
+    let me = t.get("/me", Some(&a)).await.json();
+    assert_eq!(me["private_notes_used"], body(&n));
+    // Making it shorter is always possible.
+    n.text = "Готово".into();
+    n.meta.updated_ms += 1000;
+    let p = push_ok(&t, &a, vec![item(SyncRecord::Note(n.clone()))]).await;
+    assert_eq!((p.stored, p.used), (1, body(&n)));
+}

@@ -409,6 +409,7 @@ pub async fn update(
                 Ok(v) => v,
                 Err(e) => return Ok(Err(e)),
             };
+            let before = sdb::files_of(&tx, &sub_id)?;
             sdb::replace(
                 &tx,
                 &sub_id,
@@ -420,7 +421,7 @@ pub async fn update(
                 },
             )?;
             db::queue_extracts(&tx, &req.device.files)?;
-            sdb::drop_unused_staged(&tx, &me.id)?;
+            sdb::drop_unused_staged(&tx, &me.id, &before)?;
             crate::plugins::store::clear_notes(&tx, &sub_id)?;
             for (plugin, note) in &notes {
                 crate::plugins::store::add_note(&tx, &sub_id, plugin, note)?;
@@ -454,8 +455,9 @@ pub async fn withdraw(
     st.db
         .run(move |c| {
             let tx = c.transaction()?;
+            let files = sdb::files_of(&tx, &old.id)?;
             sdb::delete(&tx, &old.id)?;
-            sdb::drop_unused_staged(&tx, &uid)?;
+            sdb::drop_unused_staged(&tx, &uid, &files)?;
             db::audit(&tx, Some(&uid), "submission.withdraw", &old.id, &old.name)?;
             tx.commit()?;
             Ok(())
@@ -581,7 +583,7 @@ pub async fn review(
                         None,
                     )?;
                     if let Some(s) = &cur.submitter_id {
-                        sdb::drop_unused_staged(&tx, s)?;
+                        sdb::drop_unused_staged(&tx, s, &sdb::files_of(&tx, &sub_id)?)?;
                     }
                     db::audit(&tx, Some(&me.id), "submission.reject", &sub_id, &cur.name)?;
                     Ok(())
@@ -739,7 +741,7 @@ fn approve_in(
         Some(&dev_id),
     )?;
     if let Some(a) = author {
-        sdb::drop_unused_staged(c, a)?;
+        sdb::drop_unused_staged(c, a, &sdb::files_of(c, sub_id)?)?;
     }
     db::audit(
         c,

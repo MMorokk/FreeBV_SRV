@@ -19,7 +19,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use freebv_ai::{AiError, Model, Request, MODELS};
+use freebv_ai::{AiError, Model, Request, Usage, MODELS};
 use freebv_api::ai::{
     self as api, AiAdmin, AiModel, AiSettings, AiStatus, AiUserAction, LedgerEntry, SetAiKey,
     TurnEvent, TurnReply, TurnRequest, TurnUsage,
@@ -428,9 +428,13 @@ async fn finish_turn(
         _permit,
     } = turn;
     let http = st.ai.http()?;
-    let resp = anthropic::stream(http, &st.ai.url(), &key, &call, on_text)
-        .await
-        .map_err(ai_error)?;
+    let resp = match anthropic::stream(http, &st.ai.url(), &key, &call, on_text).await {
+        Ok(r) => r,
+        Err((e, used)) => {
+            count_broken(st, uid, model, used, s).await;
+            return Err(ai_error(e));
+        }
+    };
     let priced = MODELS.iter().find(|m| m.id == resp.model).unwrap_or(model);
     let cost = priced.cost(&resp.usage);
     let credits = api::credits_for(cost);
@@ -483,6 +487,41 @@ async fn finish_turn(
         allowance_left: after.allowance_left,
         bonus: after.bonus,
     })
+}
+
+/// An answer that broke off costs the member nothing, but the server still
+/// pays for it, so its monthly budget must count it.
+async fn count_broken(st: &AppState, user: String, model: &Model, used: Usage, s: AiSettings) {
+    let cost = model.cost(&used);
+    if cost <= 0.0 {
+        return;
+    }
+    let id = model.id;
+    let saved = st
+        .db
+        .run(move |c| {
+            let tx = c.transaction()?;
+            store::charge(
+                &tx,
+                &store::Turn {
+                    user: &user,
+                    model: id,
+                    input: used.input,
+                    output: used.output,
+                    cache_read: used.cache_read,
+                    cache_write: used.cache_write,
+                    cost_micros: (cost * 1e6).round() as u64,
+                    ..Default::default()
+                },
+                &s,
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await;
+    if let Err(e) = saved {
+        tracing::error!("recording a broken AI answer: {e}");
+    }
 }
 
 #[derive(Debug, Deserialize)]

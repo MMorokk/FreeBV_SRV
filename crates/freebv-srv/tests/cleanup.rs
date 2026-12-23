@@ -211,3 +211,62 @@ async fn withdrawn_submissions_leave_nothing_behind() {
     assert_eq!(run(&t).await.files, 1);
     assert!(!stored(&t, board).await);
 }
+
+async fn stage(t: &T, tok: &str, data: &[u8]) {
+    let r = t
+        .send(
+            axum::http::Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/api/v1/blobs/{}?staged=true", BlobHash::of(data)))
+                .header("authorization", format!("Bearer {tok}"))
+                .body(axum::body::Body::from(data.to_vec()))
+                .unwrap(),
+        )
+        .await;
+    assert!(r.status.is_success(), "{:?}", r.json());
+}
+
+async fn submit(t: &T, tok: &str, data: &[u8]) -> common::Reply {
+    let mut d = Device::new("Submitted");
+    d.files.push(file(data, "s.brd"));
+    let body = serde_json::json!({ "device": d });
+    t.call(Method::POST, "/submissions", Some(tok), Some(body))
+        .await
+}
+
+/// Files go up first and the submission follows, maybe much later when they
+/// are large. Neither the cleanup nor another submission's end in between
+/// may take them away.
+#[tokio::test]
+async fn files_sent_ahead_of_their_submission_stay() {
+    let t = T::new();
+    let admin = t.setup_admin().await;
+    let (_, carla) = t.user(&admin, "carla", "reader").await;
+    let (one, two): (&[u8], &[u8]) = (b"first board", b"second board");
+    stage(&t, &carla, one).await;
+    assert_eq!(run(&t).await, cleanup::Cleaned::default());
+    let r = submit(&t, &carla, one).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json());
+
+    stage(&t, &carla, two).await;
+    let path = format!("/submissions/{}", r.json()["id"].as_str().unwrap());
+    let r = t.call(Method::DELETE, &path, Some(&carla), None).await;
+    assert!(r.status.is_success(), "{:?}", r.json());
+    let r = submit(&t, &carla, two).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json());
+
+    // Sent but never submitted: gone after a day.
+    let never: &[u8] = b"never submitted";
+    stage(&t, &carla, never).await;
+    age(&t).await;
+    run(&t).await;
+    assert!(!stored(&t, never).await && !stored(&t, one).await);
+    assert!(stored(&t, two).await);
+    // An old upload that is sent again counts as new.
+    let again: &[u8] = b"sent again";
+    stage(&t, &carla, again).await;
+    age(&t).await;
+    stage(&t, &carla, again).await;
+    run(&t).await;
+    assert!(stored(&t, again).await);
+}

@@ -293,3 +293,30 @@ async fn s3_round_trip_and_compression() {
     s.delete(&h, Encoding::Zstd).await.unwrap();
     assert!(!s.exists(&h, Encoding::Zstd).await.unwrap());
 }
+
+/// A download that looked the file up just before the compressor packed it
+/// still gets it.
+#[tokio::test]
+async fn a_file_packed_in_the_middle_of_a_download_is_found() {
+    use freebv_srv::{db, jobs};
+    let dir = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(object_store::memory::InMemory::new());
+    let s = Storage::with_store(store, dir.path()).unwrap();
+    let d = db::Db::memory().unwrap();
+    let data = b"PP3V3_S5 ".repeat(1000);
+    let h = hash_bytes(&data);
+    let body = futures::stream::iter([Ok::<_, String>(bytes::Bytes::from(data.clone()))]);
+    let v = s
+        .receive(h, Encoding::Identity, body, 1 << 20)
+        .await
+        .unwrap();
+    s.put(v).await.unwrap();
+    db::insert_blob(&d.conn().unwrap(), &h, data.len() as u64).unwrap();
+    let before = db::blob(&d.conn().unwrap(), &h).unwrap().unwrap();
+    jobs::compress_pending(&d, &s, 1).await.unwrap();
+    let (row, _) = jobs::open_blob(&d, &s, before).await.unwrap();
+    assert_eq!(row.encoding, Encoding::Zstd);
+    s.delete(&h, Encoding::Zstd).await.unwrap();
+    let r = jobs::open_blob(&d, &s, row).await;
+    assert!(matches!(r, Err(StorageError::NotFound)));
+}
