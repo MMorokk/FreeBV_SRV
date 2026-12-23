@@ -689,19 +689,17 @@ pub async fn get_blob(
     let row = st
         .db
         .run(move |c| {
+            let anonymous = crate::devices::anonymous_ok(&db::settings(c)?);
             let ok = match &uid {
                 Some(uid) => db::can_read_blob(c, &hash, uid)?,
-                None => {
-                    if !crate::devices::anonymous_ok(&db::settings(c)?) {
-                        return Ok(None);
-                    }
-                    db::is_public_blob(c, &hash)?
-                }
+                None => anonymous && db::is_public_blob(c, &hash)?,
             };
             let ok =
                 ok || match &device {
-                    Some(d) => db::blob_in_device(c, &hash, d, uid.as_deref())?,
-                    None => false,
+                    Some(d) if uid.is_some() || anonymous => {
+                        db::blob_in_device(c, &hash, d, uid.as_deref())?
+                    }
+                    _ => false,
                 } || match (&submission, &submitter) {
                     (Some(s), Some(me)) => {
                         crate::submissions_db::get(c, s)?.is_some_and(|r| {
@@ -718,7 +716,7 @@ pub async fn get_blob(
         })
         .await?
         .ok_or_else(AppError::not_found)?;
-    let stream = st.storage.get(&hash, row.encoding).await?;
+    let (row, stream) = crate::jobs::open_blob(&st.db, &st.storage, row).await?;
     let mut res = Body::from_stream(stream).into_response();
     let h = res.headers_mut();
     let val = |s: String| HeaderValue::from_str(&s).map_err(|_| AppError::internal());
@@ -799,6 +797,19 @@ fn beyond_own_rights() -> AppError {
     )
 }
 
+/// Someone active can manage users and roles. No change may end that.
+fn has_admin(c: &rusqlite::Connection) -> Result<bool, db::DbError> {
+    Ok(db::active_users_with(c, builtin::MANAGE_USERS)? > 0
+        && db::active_users_with(c, builtin::MANAGE_ROLES)? > 0)
+}
+
+fn no_admin_left() -> AppError {
+    AppError::new(
+        ErrorCode::Conflict,
+        "that would leave the server without an admin",
+    )
+}
+
 fn valid_role_name(n: &str) -> bool {
     (2..=32).contains(&n.len())
         && n.bytes()
@@ -853,6 +864,9 @@ pub async fn put_role(
             }
             db::put_role(&tx, &r)?;
             db::audit(&tx, Some(&uid), "role.update", &r.name, "")?;
+            if !has_admin(&tx)? {
+                return Ok(Err(no_admin_left()));
+            }
             let saved = db::role(&tx, &r.name)?;
             tx.commit()?;
             Ok(Ok(saved))
@@ -1087,15 +1101,8 @@ pub async fn update_user(
                 row.totp_enabled = false;
                 sign_out = true;
             }
-            // Never leave the server without an active user who can manage
-            // users and roles.
-            if db::active_users_with(&tx, builtin::MANAGE_USERS)? == 0
-                || db::active_users_with(&tx, builtin::MANAGE_ROLES)? == 0
-            {
-                return Ok(Err(AppError::new(
-                    ErrorCode::Conflict,
-                    "that would leave the server without an admin",
-                )));
+            if !has_admin(&tx)? {
+                return Ok(Err(no_admin_left()));
             }
             if sign_out {
                 db::delete_user_sessions(&tx, &row.id)?;

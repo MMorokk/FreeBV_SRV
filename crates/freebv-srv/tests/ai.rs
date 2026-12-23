@@ -597,6 +597,10 @@ async fn a_live_answer_that_breaks_off_says_so_and_costs_nothing() {
     };
     assert!(!e.message.contains("secret detail"));
     assert_eq!(status(&s, &s.ana).await.allowance_left, 1000);
+    // The server still pays for what was read and written until then, so
+    // its monthly budget counts it: 1000 x $2 + 1 x $10 per million.
+    let v = admin_view(&s).await;
+    assert!((v.spent_this_month_usd - 0.00201).abs() < 1e-9, "{v:?}");
 }
 
 #[tokio::test]

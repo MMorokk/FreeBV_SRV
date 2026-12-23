@@ -337,8 +337,19 @@ pub fn matching(names: &[String], words: &[String], max: usize) -> Vec<String> {
 /// About 160 characters of `text` around the first word of the search it
 /// contains.
 pub fn snippet(text: &str, words: &[String]) -> Option<String> {
-    let lower = text.to_ascii_lowercase();
-    let at = words.iter().filter_map(|w| lower.find(w.as_str())).min()?;
+    let lower = text.to_lowercase();
+    let mut at = words.iter().filter_map(|w| lower.find(w.as_str())).min()?;
+    if !text.is_ascii() {
+        // Some letters change length in lowercase: find the place in `text`.
+        let mut seen = 0;
+        at = text
+            .char_indices()
+            .find(|(_, c)| {
+                seen += c.to_lowercase().map(char::len_utf8).sum::<usize>();
+                seen > at
+            })?
+            .0;
+    }
     let mut start = at.saturating_sub(70);
     while !text.is_char_boundary(start) {
         start -= 1;
@@ -494,5 +505,10 @@ mod tests {
             "{s}"
         );
         assert!(snippet("nothing here", &w).is_none());
+        let s = snippet("Контролер ЖИВЛЕННЯ CD3217", &words("живлення")).unwrap();
+        assert!(s.contains("ЖИВЛЕННЯ"), "{s}");
+        // Lowercase letters can be longer than their capitals.
+        let t = format!("{}Ä CD3217", "İ".repeat(300));
+        assert!(snippet(&t, &w).unwrap().contains("CD3217"));
     }
 }

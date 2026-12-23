@@ -222,3 +222,70 @@ async fn finds_parts_nets_and_pdf_text() {
         StatusCode::UNAUTHORIZED
     );
 }
+
+async fn save(t: &T, tok: &str, d: &Device) {
+    let body = serde_json::to_value(SaveDevice {
+        device: d.clone(),
+        visibility: Visibility::Public,
+    })
+    .unwrap();
+    let r = t
+        .call(Method::POST, "/devices", Some(tok), Some(body.clone()))
+        .await;
+    if r.status == StatusCode::CONFLICT {
+        let path = format!("/devices/{}", d.id);
+        let r = t.call(Method::PUT, &path, Some(tok), Some(body)).await;
+        assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+    } else {
+        assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json());
+    }
+}
+
+/// One file missing from storage (a partial restore, say) must not keep
+/// every other file from being read and packed.
+#[tokio::test]
+async fn a_missing_file_does_not_hold_up_the_others() {
+    let t = T::new();
+    t.state.set_extractor(Some(exe()));
+    let admin = t.setup_admin().await;
+    let lost = upload(&t, &admin, &b"lost board ".repeat(500)).await;
+    let mut a = Device::new("Lost");
+    a.files.push(file(lost, "lost.brd", FileKind::Boardview));
+    save(&t, &admin, &a).await;
+    (t.state.storage)
+        .delete(&lost, freebv_api::blob::Encoding::Identity)
+        .await
+        .unwrap();
+    let brd = upload(&t, &admin, &fixture("mlab-ALTIMET02.brd")).await;
+    let mut b = Device::new("Altimeter");
+    b.files.push(file(brd, "x.brd", FileKind::Boardview));
+    save(&t, &admin, &b).await;
+
+    index_all(&t).await;
+    assert_eq!(search(&t, Some(&admin), "MISO").await.hits.len(), 1);
+    let (db, storage) = (&t.state.db, &t.state.storage);
+    while freebv_srv::jobs::compress_pending(db, storage, 1)
+        .await
+        .unwrap()
+        > 0
+    {}
+}
+
+/// A file first listed as the wrong kind is read again once that is
+/// corrected.
+#[tokio::test]
+async fn correcting_a_files_kind_reads_it_again() {
+    let t = T::new();
+    t.state.set_extractor(Some(exe()));
+    let admin = t.setup_admin().await;
+    let brd = upload(&t, &admin, &fixture("mlab-ALTIMET02.brd")).await;
+    let mut d = Device::new("Altimeter");
+    d.files.push(file(brd, "x.brd", FileKind::Schematic));
+    save(&t, &admin, &d).await;
+    index_all(&t).await;
+    assert!(search(&t, Some(&admin), "MISO").await.hits.is_empty());
+    d.files[0].kind = FileKind::Boardview;
+    save(&t, &admin, &d).await;
+    index_all(&t).await;
+    assert_eq!(search(&t, Some(&admin), "MISO").await.hits.len(), 1);
+}

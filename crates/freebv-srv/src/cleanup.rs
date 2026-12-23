@@ -3,7 +3,7 @@
 //! Two steps:
 //!
 //! 1. **Loose uploads.** An upload gives its sender a reference to the file
-//!    (and, for private uploads, charges their private space). A reference
+//!    (and, for private and staged uploads, charges their space). A reference
 //!    that none of the sender's own devices, synced notes or open
 //!    submissions uses for a day is dropped, which frees that space after a
 //!    device is deleted or a file taken out of it.
@@ -45,16 +45,17 @@ pub struct Cleaned {
     pub bytes: u64,
 }
 
-/// Drops staged references no open submission names (any user) and
-/// uploads unused for [`LOOSE_AFTER_SECS`].
+/// Drops references nothing of their user's has used for
+/// [`LOOSE_AFTER_SECS`]: staged ones no open submission names, and other
+/// uploads.
 pub fn release_references(c: &Connection, now: i64) -> Result<usize, DbError> {
     let staged = c.execute(
-        "DELETE FROM blob_refs WHERE staged = 1 AND NOT EXISTS (
+        "DELETE FROM blob_refs WHERE staged = 1 AND created < ?1 AND NOT EXISTS (
              SELECT 1 FROM submission_files f
              JOIN submissions s ON s.id = f.submission_id
              WHERE f.hash = blob_refs.hash AND s.submitter = blob_refs.user_id
                AND s.state IN ('pending', 'changes_requested'))",
-        [],
+        [now - LOOSE_AFTER_SECS],
     )?;
     let loose = c.execute(
         "DELETE FROM blob_refs WHERE staged = 0 AND created < ?1

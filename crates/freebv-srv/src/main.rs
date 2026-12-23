@@ -198,7 +198,7 @@ async fn serve(cfg: Config) -> Res {
         );
     }
     let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
+        stop_signal().await;
         tracing::info!("shutting down");
     };
     let limits = freebv_srv::serve::Limits {
@@ -207,6 +207,30 @@ async fn serve(cfg: Config) -> Res {
     };
     freebv_srv::serve::serve_with(listener, tls.config, router(state), limits, shutdown).await?;
     Ok(())
+}
+
+/// Waits for Ctrl+C, or for SIGTERM, which is how Docker and systemd ask a
+/// program to stop.
+async fn stop_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => tokio::select! {
+                () = ctrl_c => {}
+                _ = term.recv() => {}
+            },
+            Err(e) => {
+                tracing::warn!("can't listen for SIGTERM: {e}");
+                ctrl_c.await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    ctrl_c.await;
 }
 
 /// Hourly chores: removes rejected submissions the server no longer keeps,

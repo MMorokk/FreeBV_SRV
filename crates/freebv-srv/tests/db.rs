@@ -134,3 +134,32 @@ fn audit_log() {
         .unwrap();
     assert_eq!(n, 1);
 }
+
+/// People saving at the same moment wait for each other; nobody gets
+/// "database is locked".
+#[test]
+fn writers_at_the_same_time_wait_for_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("srv.db")).unwrap();
+    let start = std::sync::Barrier::new(6);
+    std::thread::scope(|s| {
+        for w in 0..6 {
+            let (db, start) = (&db, &start);
+            s.spawn(move || {
+                start.wait();
+                for i in 0..40 {
+                    // Look first, then write, like most requests.
+                    let mut c = db.conn().unwrap();
+                    let tx = c.transaction().unwrap();
+                    db::settings(&tx).unwrap();
+                    db::audit(&tx, None, "test", "", &format!("{w} {i}")).unwrap();
+                    tx.commit().unwrap();
+                }
+            });
+        }
+    });
+    let n: i64 = (db.conn().unwrap())
+        .query_row("SELECT COUNT(*) FROM audit", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 240);
+}
