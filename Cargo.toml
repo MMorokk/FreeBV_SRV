@@ -22,7 +22,7 @@ freebv-formats = { git = "https://github.com/MMorokk/FreeBV", rev = "b55a84fb725
 # so server-shared AI builds the same requests as the app.
 freebv-ai = { git = "https://github.com/MMorokk/FreeBV", rev = "acecedc06daf61709bced8d4f2170aa3742652eb", version = "0.1.0-alpha.10" }
 # Runs server plugins (WASM components) with permission-checked host calls.
-freebv-plugin-host = { git = "https://github.com/MMorokk/FreeBV", rev = "b879ae1d412da4d434833e0daf429af534057eab", version = "0.1.0-alpha.10" }
+freebv-plugin-host = { git = "https://github.com/MMorokk/FreeBV", rev = "276944da3c69f11d172a49237f6c2b5ac79c7692", version = "0.1.0-alpha.10" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
