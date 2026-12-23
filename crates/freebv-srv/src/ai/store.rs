@@ -310,6 +310,15 @@ pub fn reward_for(req: &SubmitRequest, s: &AiSettings) -> u64 {
         .saturating_add(count("set").saturating_mul(s.reward_reading_set))
 }
 
+/// What plugins said a submission earns (`ai.reward`), in place of
+/// [`reward_for`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Quote {
+    pub credits: u64,
+    /// The plugins' reasons, each on one line.
+    pub why: Vec<String>,
+}
+
 /// Grants the reward for an approved submission, within the monthly cap.
 /// Does nothing while AI is off. Run inside the approval's transaction.
 pub fn reward(
@@ -319,6 +328,7 @@ pub fn reward(
     req: &SubmitRequest,
     name: &str,
     reviewer: &str,
+    quote: Option<&Quote>,
 ) -> Result<u64, DbError> {
     let s = settings(c)?;
     if !s.enabled {
@@ -331,9 +341,16 @@ pub fn reward(
         |r| r.get(0),
     )?;
     let room = s.monthly_reward_cap.saturating_sub(got.max(0) as u64);
-    let amount = reward_for(req, &s).min(room);
+    let amount = quote
+        .map_or_else(|| reward_for(req, &s), |q| q.credits)
+        .min(room);
     if amount > 0 {
-        let reason: String = format!("approved: {name}").chars().take(200).collect();
+        let mut reason = format!("approved: {name}");
+        for w in quote.iter().flat_map(|q| &q.why) {
+            reason.push_str("; ");
+            reason.push_str(w);
+        }
+        let reason: String = reason.chars().take(200).collect();
         add(
             c,
             user,

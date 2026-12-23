@@ -266,6 +266,10 @@ pub struct AiStatus {
     /// Most photos in one conversation; 0 when photos are not taken.
     #[serde(default)]
     pub max_photos: u32,
+    /// Names of server plugins that read what members ask, to check it
+    /// before it goes to the AI. Apps show them to the member.
+    #[serde(default)]
+    pub read_by_plugins: Vec<String>,
 }
 
 /// `POST /ai/turn`: the conversation so far, in Messages API form.

@@ -1,8 +1,9 @@
 //! Plugins on this server. See `freebv_api::plugin`.
 //!
 //! Admins upload signed `.fbvp` packages. Server plugins run in the FreeBV
-//! plugin host (WASM, no WASI, no network) on three hooks: checking
-//! uploads, reviewing submissions and adding search words. Each call gets
+//! plugin host (WASM, no WASI, no network) on hooks: checking uploads,
+//! reviewing submissions, adding search words, checking AI questions and
+//! setting AI rewards. Each call gets
 //! one item and a fresh instance with short limits; what a plugin keeps
 //! goes in its own key-value store ([`store::DbKv`]). App plugins are only
 //! stored and listed, for members' apps to install after their own consent.
@@ -14,6 +15,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
 
 use freebv_api::plugin::PluginLogLine;
+use freebv_plugin_host::server::ai::{AiRequest, RewardRequest};
 use freebv_plugin_host::server::wit::{IndexItem, Submission, Upload, Verdict};
 use freebv_plugin_host::server::{Called, ServerPlugin};
 use freebv_plugin_host::wit::Level;
@@ -157,6 +159,7 @@ impl Plugins {
         let perm = match hook {
             "upload.validate" => "upload.read",
             "submission.review" => "submission.read",
+            "ai.request.filter" => "ai.read",
             _ => return Vec::new(),
         };
         self.broken
@@ -315,6 +318,54 @@ impl Plugins {
             }
         }
         out
+    }
+
+    /// Runs `ai.request.filter` on a request about to go to the AI. `Err`
+    /// is the reason shown to the member. As with uploads, a check that
+    /// did not run refuses.
+    pub fn filter_ai(&self, r: &AiRequest) -> Result<(), String> {
+        if let Some(id) = self.missing("ai.request.filter").first() {
+            return Err(format!(
+                "this server's {id} plugin is not running, so questions can't be checked; \
+                 tell its admin"
+            ));
+        }
+        for p in self.with("ai.request.filter") {
+            match self.record(&p, "ai.request.filter", p.plugin.filter_ai_request(r)) {
+                Some(Ok(())) => {}
+                Some(Err(why)) => return Err(format!("{}: {}", p.name, clip(&why, 300))),
+                None => {
+                    return Err(format!(
+                        "{} could not check this question; try again later",
+                        p.name
+                    ))
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Names of the plugins that read AI conversations, for members.
+    pub fn ai_readers(&self) -> Vec<String> {
+        self.with("ai.request.filter")
+            .iter()
+            .map(|p| p.name.clone())
+            .collect()
+    }
+
+    /// Runs `ai.reward`, each plugin starting from what the one before it
+    /// said. Returns the credits and the plugins' reasons. A plugin that
+    /// fails changes nothing: the admin's table and cap still hold.
+    pub fn reward(&self, mut r: RewardRequest) -> (u64, Vec<String>) {
+        let mut why = Vec::new();
+        for p in self.with("ai.reward") {
+            if let Some(v) = self.record(&p, "ai.reward", p.plugin.ai_reward(&r)) {
+                r.credits = v.credits;
+                let one_line = |t: String| t.split_whitespace().collect::<Vec<_>>().join(" ");
+                why.extend(v.reason.map(one_line).filter(|t| !t.is_empty()));
+            }
+        }
+        (r.credits, why)
     }
 }
 
