@@ -479,9 +479,11 @@ impl Client {
         if self.missing(&[hash])?.is_empty() {
             return Ok(BlobStored { hash, size });
         }
-        let mut req = self
-            .req(Method::PUT, &format!("/blobs/{hash}?{query}"))
-            .header(blob::SIZE_HEADER, size.to_string());
+        let put = || {
+            self.req(Method::PUT, &format!("/blobs/{hash}?{query}"))
+                .header(blob::SIZE_HEADER, size.to_string())
+        };
+        let mut req = put();
         // Kept alive until the request is sent.
         let mut _packed = None;
         if size >= COMPRESS_FROM {
@@ -501,7 +503,21 @@ impl Client {
         } else {
             req = req.body(std::fs::read(path)?);
         }
-        parse(self.send(req)?)
+        match self.send(req) {
+            // The server may refuse a file before it has all of it, and
+            // reqwest then drops the answer. The limits are checked before
+            // the file is read, so asking without it tells why. The one
+            // answer that means nothing is that the empty file is wrong.
+            Err(ClientError::Http(e)) if e.is_body() => {
+                match parse::<BlobStored>(self.send(put().body(""))?) {
+                    Err(why) if why.code().is_some_and(|c| c != ErrorCode::HashMismatch) => {
+                        Err(why)
+                    }
+                    _ => Err(ClientError::Http(e)),
+                }
+            }
+            r => parse(r?),
+        }
     }
 
     /// Downloads a blob into `dest`: unpacks it with a limit of `max_size`
