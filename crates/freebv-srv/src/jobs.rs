@@ -1,8 +1,11 @@
 //! Background work that must not slow an upload down.
 
 use crate::db::{self, Db, DbError};
+use crate::search::NoteEntry;
 use crate::storage::{Storage, StorageError};
 use freebv_api::blob::Encoding;
+use freebv_api::device::Visibility;
+use freebv_api::sync::SyncRecord;
 
 #[derive(Debug, thiserror::Error)]
 pub enum JobError {
@@ -121,7 +124,11 @@ pub async fn index_pending(st: &crate::app::AppState, batch: usize) -> Result<us
                         }
                     }
                 }
-                rows.push((id, row, groups, files));
+                let notes = match &row {
+                    Some(r) if r.visibility == Visibility::Public => note_entries(c, &id)?,
+                    _ => Vec::new(),
+                };
+                rows.push((id, row, groups, files, notes));
             }
             Ok(rows)
         })
@@ -129,24 +136,27 @@ pub async fn index_pending(st: &crate::app::AppState, batch: usize) -> Result<us
     if rows.is_empty() {
         return Ok(done);
     }
-    let ids: Vec<String> = rows.iter().map(|(id, _, _, _)| id.clone()).collect();
+    let ids: Vec<String> = rows.iter().map(|(id, ..)| id.clone()).collect();
     let search = st.search.clone();
     let st2 = st.clone();
     let res = tokio::task::spawn_blocking(move || {
-        for (id, row, groups, files) in &rows {
+        for (id, row, groups, files, notes) in &rows {
             let files: Vec<_> = files
                 .iter()
                 .map(|(kind, s, blob)| (*kind, with_plugin_terms(&st2, s, blob)))
                 .collect();
             let files = &files;
             match row {
-                Some(r) => search.put(
-                    &r.device,
-                    r.visibility,
-                    r.owner_id.as_deref(),
-                    groups,
-                    files,
-                )?,
+                Some(r) => {
+                    search.put(
+                        &r.device,
+                        r.visibility,
+                        r.owner_id.as_deref(),
+                        groups,
+                        files,
+                    )?;
+                    search.put_notes(&r.device, notes)?;
+                }
                 None => search.remove(id)?,
             }
         }
@@ -169,6 +179,28 @@ pub async fn index_pending(st: &crate::app::AppState, batch: usize) -> Result<us
     res??;
     done += ids.len();
     Ok(done)
+}
+
+/// A device's public notes, for the index.
+fn note_entries(c: &rusqlite::Connection, device: &str) -> Result<Vec<NoteEntry>, DbError> {
+    let mut out = Vec::new();
+    for (board, kind, body, _) in crate::submissions_db::records(c, device)? {
+        if kind != "note" {
+            continue;
+        }
+        let SyncRecord::Note(n) = crate::sync::parse_row(&kind, &body)? else {
+            continue;
+        };
+        if n.meta.deleted_ms.is_some() {
+            continue;
+        }
+        out.push(NoteEntry {
+            id: n.id.to_string(),
+            board: board.to_string(),
+            text: format!("{} {} {}", n.target.label(), n.tags.join(" "), n.text),
+        });
+    }
+    Ok(out)
 }
 
 fn unpack(stored: &[u8], size: u64) -> Result<Vec<u8>, String> {

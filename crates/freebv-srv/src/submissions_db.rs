@@ -395,6 +395,30 @@ pub fn records(
         .collect()
 }
 
+/// One public note: its board file, body and author's name.
+pub fn note(
+    c: &Connection,
+    device: &str,
+    id: &str,
+) -> Result<Option<(BlobHash, String, String)>, DbError> {
+    let row: Option<(Vec<u8>, String, String)> = c
+        .query_row(
+            "SELECT r.board, r.body, COALESCE(u.username, '')
+             FROM device_records r LEFT JOIN users u ON u.id = r.author
+             WHERE r.device_id = ?1 AND r.id = ?2 AND r.kind = 'note'",
+            [device, id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    row.map(|(b, body, author)| {
+        let b: [u8; 32] = b
+            .try_into()
+            .map_err(|_| DbError::Corrupt("board hash".into()))?;
+        Ok((BlobHash::from_bytes(b), body, author))
+    })
+    .transpose()
+}
+
 pub fn record_count(c: &Connection, device: &str) -> Result<u32, DbError> {
     let n: i64 = c.query_row(
         "SELECT COUNT(*) FROM device_records WHERE device_id = ?1",

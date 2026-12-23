@@ -12,14 +12,17 @@ pub mod gate;
 pub mod store;
 
 use std::sync::{OnceLock, RwLock};
+use std::time::Duration;
 
+use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use freebv_ai::{AiError, Model, Request, MODELS};
 use freebv_api::ai::{
     self as api, AiAdmin, AiModel, AiSettings, AiStatus, AiUserAction, LedgerEntry, SetAiKey,
-    TurnReply, TurnRequest, TurnUsage,
+    TurnEvent, TurnReply, TurnRequest, TurnUsage,
 };
 use freebv_api::perm::builtin;
 use freebv_api::ErrorCode;
@@ -190,6 +193,8 @@ pub async fn status(State(st): State<AppState>, u: User) -> AppResult<Json<AiSta
         reward_board: s.reward_board,
         reward_note: s.reward_note,
         reward_reading_set: s.reward_reading_set,
+        streaming: true,
+        max_photos: s.max_photos,
     }))
 }
 
@@ -218,18 +223,98 @@ fn ai_error(e: AiError) -> AppError {
             "the AI service is busy; try again in a minute",
         ),
         AiError::BadRequest(m) => AppError::bad(format!("the AI service refused the request: {m}")),
-        AiError::Server(_) | AiError::Network(_) | AiError::Parse(_) => {
+        AiError::Server(_)
+        | AiError::Network(_)
+        | AiError::Parse(_)
+        | AiError::Denied(_)
+        | AiError::CutOff(_)
+        | AiError::Stopped => {
             AppError::new(ErrorCode::Other, "the AI service had an error; try again")
         }
     }
 }
 
+/// Largest turn without photos: a long conversation with tool results.
+const TEXT_LIMIT: usize = 8 << 20;
+/// Largest turn with photos. Room for 20 of the size FreeBV sends.
+const PHOTO_LIMIT: usize = 48 << 20;
+
 /// `POST /ai/turn`.
 pub async fn turn(
     State(st): State<AppState>,
     u: User,
-    Json(req): Json<TurnRequest>,
+    req: axum::extract::Request,
 ) -> AppResult<Json<TurnReply>> {
+    let ready = prepare(&st, &u, req).await?;
+    // On its own task: the call costs money from here on, so it is recorded
+    // even when the app stops waiting for the answer.
+    tokio::spawn(async move { finish_turn(&st, ready, |_| {}).await })
+        .await
+        .map_err(|_| AppError::internal())?
+        .map(Json)
+}
+
+/// How often a quiet stream says it is still there.
+const PING: Duration = Duration::from_secs(15);
+
+/// `POST /ai/turn/stream`.
+pub async fn turn_stream(
+    State(st): State<AppState>,
+    u: User,
+    req: axum::extract::Request,
+) -> AppResult<Response> {
+    let ready = prepare(&st, &u, req).await?;
+    // Unbounded, but an answer has a length limit; a slow reader must not
+    // hold up the call.
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    // On its own task, read to the end and charged in full even if the app
+    // hangs up, as above.
+    tokio::spawn(async move {
+        let text = tx.clone();
+        let end = match finish_turn(&st, ready, |t| {
+            let _ = text.send(TurnEvent::Text { text: t });
+        })
+        .await
+        {
+            Ok(r) => TurnEvent::Done(Box::new(r)),
+            Err(e) => TurnEvent::Error(e.0),
+        };
+        let _ = tx.send(end);
+    });
+    let lines = futures::stream::unfold(rx, |mut rx| async move {
+        let ev = match tokio::time::timeout(PING, rx.recv()).await {
+            Ok(None) => return None,
+            Ok(Some(ev)) => ev,
+            Err(_) => TurnEvent::Ping,
+        };
+        let line = serde_json::to_vec(&ev).map(|mut l| {
+            l.push(b'\n');
+            l
+        });
+        Some((line, rx))
+    });
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/x-ndjson"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Body::from_stream(lines),
+    )
+        .into_response())
+}
+
+/// A checked turn, ready to send.
+struct Ready {
+    settings: AiSettings,
+    key: String,
+    model: &'static Model,
+    call: Request,
+    user: String,
+    _permit: gate::Permit,
+}
+
+/// Checks that `u` may start a turn now, then reads and checks the turn.
+async fn prepare(st: &AppState, u: &User, req: axum::extract::Request) -> AppResult<Ready> {
     let uid = u.id().to_owned();
     let (s, key, m, b, spent) = st
         .db
@@ -246,12 +331,43 @@ pub async fn turn(
             ))
         })
         .await?;
-    if let Some((code, msg)) = refusal(&u, &s, key.is_some(), &m, &b, spent) {
+    if let Some((code, msg)) = refusal(u, &s, key.is_some(), &m, &b, spent) {
         return Err(AppError::new(code, msg));
     }
     let Some(key) = key else {
         return Err(AppError::forbidden());
     };
+    let permit = st
+        .ai
+        .gate
+        .enter(u.id(), s.turns_per_minute, s.concurrent_turns)
+        .map_err(|b| {
+            AppError::new(
+                ErrorCode::RateLimited,
+                match b {
+                    gate::Busy::Running => "wait for your last question to finish",
+                    gate::Busy::TooMany => "too many AI questions in a minute; wait a little",
+                },
+            )
+        })?;
+    // Read only now, so nobody who may not ask can make the server hold a
+    // large body, and nobody more of them than they may have turns.
+    let limit = if s.max_photos > 0 {
+        PHOTO_LIMIT
+    } else {
+        TEXT_LIMIT
+    };
+    let body = axum::body::to_bytes(req.into_body(), limit)
+        .await
+        .map_err(|_| {
+            AppError::new(
+                ErrorCode::PayloadTooLarge,
+                "the conversation is too large for this server; start a new one",
+            )
+        })?;
+    let req: TurnRequest = serde_json::from_slice(&body)
+        .map_err(|e| AppError::bad(format!("not a valid AI turn: {e}")))?;
+    drop(body);
     let model_id = if req.model.is_empty() {
         s.models.first().cloned().unwrap_or_default()
     } else {
@@ -269,7 +385,7 @@ pub async fn turn(
         .filter(|t| req.tools.contains(&t.name))
         .collect();
     let names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
-    check::messages(&req.messages, &names, s.max_messages).map_err(AppError::bad)?;
+    check::messages(&req.messages, &names, s.max_messages, s.max_photos).map_err(AppError::bad)?;
     let estimate = check::estimate_tokens(&req.messages);
     if estimate > u64::from(s.max_input_tokens) {
         return Err(AppError::new(
@@ -281,55 +397,47 @@ pub async fn turn(
             ),
         ));
     }
-    let permit = st
-        .ai
-        .gate
-        .enter(u.id(), s.turns_per_minute, s.concurrent_turns)
-        .map_err(|b| {
-            AppError::new(
-                ErrorCode::RateLimited,
-                match b {
-                    gate::Busy::Running => "wait for your last question to finish",
-                    gate::Busy::TooMany => "too many AI questions in a minute; wait a little",
-                },
-            )
-        })?;
     let call = Request {
         model,
         system: freebv_ai::help::SYSTEM.to_owned(),
         tools,
         messages: req.messages,
     };
-    // On its own task: the call costs money from here on, so it is recorded
-    // even when the app stops waiting for the answer.
-    let user = u.id().to_owned();
-    tokio::spawn(async move {
-        let _permit = permit;
-        finish_turn(&st, s, key, model, call, user).await
+    Ok(Ready {
+        settings: s,
+        key,
+        model,
+        call,
+        user: u.id().to_owned(),
+        _permit: permit,
     })
-    .await
-    .map_err(|_| AppError::internal())?
 }
 
 /// Makes the call and charges for it.
 async fn finish_turn(
     st: &AppState,
-    s: AiSettings,
-    key: String,
-    model: &'static freebv_ai::Model,
-    call: Request,
-    uid: String,
-) -> AppResult<Json<TurnReply>> {
+    turn: Ready,
+    on_text: impl FnMut(String),
+) -> AppResult<TurnReply> {
+    let Ready {
+        settings: s,
+        key,
+        model,
+        call,
+        user: uid,
+        _permit,
+    } = turn;
     let http = st.ai.http()?;
-    let resp = anthropic::send(http, &st.ai.url(), &key, &call)
+    let resp = anthropic::stream(http, &st.ai.url(), &key, &call, on_text)
         .await
         .map_err(ai_error)?;
     let priced = MODELS.iter().find(|m| m.id == resp.model).unwrap_or(model);
     let cost = priced.cost(&resp.usage);
     let credits = api::credits_for(cost);
-    let text = s
-        .store_conversations
-        .then(|| serde_json::json!({"messages": call.messages, "reply": resp.content}).to_string());
+    let text = s.store_conversations.then(|| {
+        let said = check::without_photos(&call.messages);
+        serde_json::json!({"messages": said, "reply": resp.content}).to_string()
+    });
     let answered = if resp.model.is_empty() {
         model.id.to_owned()
     } else {
@@ -360,7 +468,7 @@ async fn finish_turn(
             Ok(b)
         })
         .await?;
-    Ok(Json(TurnReply {
+    Ok(TurnReply {
         content: resp.content,
         stop_reason: resp.stop_reason,
         refusal_category: resp.refusal_category,
@@ -374,7 +482,7 @@ async fn finish_turn(
         credits,
         allowance_left: after.allowance_left,
         bonus: after.bonus,
-    }))
+    })
 }
 
 #[derive(Debug, Deserialize)]

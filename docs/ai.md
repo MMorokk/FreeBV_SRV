@@ -40,6 +40,7 @@ credits cost you.
 | Monthly budget | $20 | The whole server's spending per calendar month. AI stops for everyone when it is reached. |
 | Largest request | 150000 tokens | Estimated input size of one turn. |
 | Longest conversation | 200 messages | After that a member starts a new one. |
+| Photos per conversation | 0 | How many photos a member may add to one conversation, up to 20. 0: none. |
 | Turns per minute | 10 | Per member. |
 | Turns at once | 1 | Per member. |
 | Account age | 0 days | New accounts wait this long before using AI. |
@@ -48,6 +49,19 @@ credits cost you.
 
 Usage (tokens, cost, credits) is always logged per turn, because the
 limits need it. The conversation text is not kept unless you turn that on.
+
+**Photos** are off until you allow some, because they cost more: every
+question sends the conversation's photos again, and a large photo counts as
+up to about 4,800 tokens each time. With Claude Sonnet that is about one
+cent (10 credits) per photo per question. The photos pass through your
+server to Anthropic and are never saved on it, not even with "Keep
+conversations" on; the record then says `[photo]`.
+
+**Live answers.** Members see an answer while it is being written. If
+someone stops it or closes FreeBV, the server still reads the answer to the
+end and charges it in full. A reverse proxy in front of
+the server must not buffer `/api/v1/ai/turn/stream`, or answers arrive all
+at once.
 
 Anthropic's own rate limits and your Console spending limit still apply on
 top; if Anthropic refuses a request, members see that the AI service is
@@ -83,8 +97,9 @@ turn it:
 - uses FreeBV's own system prompt and tool list, built into the server;
   members can't change them or add their own tools;
 - accepts only a conversation FreeBV's AI panel makes: text from the
-  member, results of FreeBV's board tools, and the model's earlier answers.
-  No images, files or other content types;
+  member, results of FreeBV's board tools, the model's earlier answers and,
+  if you allow them, JPEG or PNG photos. No links to pictures, documents or
+  other content types;
 - uses only the models you allowed.
 
 The board tools still run in the member's FreeBV, on the board they have

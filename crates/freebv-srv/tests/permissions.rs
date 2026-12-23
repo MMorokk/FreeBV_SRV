@@ -86,6 +86,12 @@ fn cases() -> Vec<Case> {
         },
         Case {
             method: M::GET,
+            path: "/search/notes?q=matrix",
+            body: None,
+            allowed: &["admin", "moderator", "uploader", "reader"],
+        },
+        Case {
+            method: M::GET,
             path: "/sync?since=0",
             body: None,
             allowed: &["admin", "moderator", "uploader", "reader"],

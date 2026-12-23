@@ -503,6 +503,79 @@ pub async fn search(
     Ok(Json(SearchResults { hits, pending }))
 }
 
+/// `GET /api/v1/search/notes`: community notes, only those published with
+/// public devices.
+pub async fn search_notes(
+    State(st): State<AppState>,
+    MaybeUser(u): MaybeUser,
+    Query(q): Query<freebv_api::search::NoteQuery>,
+) -> AppResult<Json<freebv_api::search::NoteResults>> {
+    use freebv_api::search::{NoteHit, NoteResults, MAX_NOTES, MAX_NOTE_TEXT};
+    use freebv_api::sync::SyncRecord;
+    reader(&st, u).await?;
+    if q.q.chars().count() > 200 {
+        return Err(AppError::bad("search: at most 200 characters"));
+    }
+    let limit = q.limit.unwrap_or(10).clamp(1, MAX_NOTES) as usize;
+    let search = st.search.clone();
+    let board = q.board;
+    let found = tokio::task::spawn_blocking(move || {
+        let hex = q.board.map(|b| b.to_string());
+        search.notes(&q.q, hex.as_deref(), q.board_only, limit)
+    })
+    .await
+    .map_err(|_| AppError::internal())?
+    .map_err(|e| {
+        tracing::error!("{e}");
+        AppError::internal()
+    })?;
+    let notes = st
+        .db
+        .run(move |c| {
+            let mut notes = Vec::new();
+            for (dev, id) in found {
+                // The index holds only public devices' notes but may lag
+                // behind: check again.
+                let Some(row) = db::device(c, &dev)? else {
+                    continue;
+                };
+                if row.visibility != Visibility::Public {
+                    continue;
+                }
+                let Some((on, body, author)) = crate::submissions_db::note(c, &dev, &id)? else {
+                    continue;
+                };
+                let SyncRecord::Note(n) = crate::sync::parse_row("note", &body)? else {
+                    continue;
+                };
+                if n.meta.deleted_ms.is_some() {
+                    continue;
+                }
+                let mut text = n.text;
+                if let Some((at, _)) = text.char_indices().nth(MAX_NOTE_TEXT) {
+                    text.truncate(at);
+                    text.push('…');
+                }
+                notes.push(NoteHit {
+                    device: row.device.id,
+                    device_name: row.device.name,
+                    board_number: row.device.board_number,
+                    board: on,
+                    same_board: board == Some(on),
+                    note: n.id,
+                    target: n.target,
+                    text,
+                    author,
+                    updated_ms: n.meta.updated_ms,
+                    photos: n.photos.len() as u32,
+                });
+            }
+            Ok(notes)
+        })
+        .await?;
+    Ok(Json(NoteResults { notes }))
+}
+
 /// `PUT /devices/{id}/shares/{group}`: the owner shares a device with a
 /// group they are in.
 pub async fn share(

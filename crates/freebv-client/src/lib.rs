@@ -23,14 +23,15 @@ pub use lan::{find_lan_servers, LanServer};
 pub use lists::{fetch_server_list, key_line, verify as verify_list, FetchedList};
 
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
 use std::time::Duration;
 
 pub use freebv_api as api;
 use freebv_api::admin::{AuditEntry, CreateUser, RoleUpdate, UpdateUser, UserSummary};
 use freebv_api::ai::{
-    AiAdmin, AiSettings, AiStatus, AiUserAction, LedgerEntry, SetAiKey, TurnReply, TurnRequest,
+    AiAdmin, AiSettings, AiStatus, AiUserAction, LedgerEntry, SetAiKey, TurnEvent, TurnReply,
+    TurnRequest,
 };
 use freebv_api::auth::{
     DisableTwoFactor, LoginRequest, Me, PasswordCheck, Session, SetupRequest, TotpCode,
@@ -47,7 +48,7 @@ use freebv_api::join::{
 use freebv_api::moderation::{BlockRequest, Blocked, BlockedFile};
 use freebv_api::perm::Role;
 use freebv_api::plugin::{PluginInfo, PluginLogLine, PluginUpdate, PluginUpload, MAX_PACKAGE};
-use freebv_api::search::{SearchQuery, SearchResults};
+use freebv_api::search::{NoteQuery, NoteResults, SearchQuery, SearchResults};
 use freebv_api::settings::Settings;
 use freebv_api::storage::{StorageMove, StorageStatus, StorageTarget};
 use freebv_api::submission::{
@@ -645,6 +646,11 @@ impl Client {
     pub fn search(&self, q: &SearchQuery) -> Result<SearchResults> {
         parse(self.send(self.req(Method::GET, "/search").query(q))?)
     }
+    /// Community notes: those published with public devices. Only on
+    /// servers with `search::NOTES_FEATURE`.
+    pub fn search_notes(&self, q: &NoteQuery) -> Result<NoteResults> {
+        parse(self.send(self.req(Method::GET, "/search/notes").query(q))?)
+    }
     // ---- groups and sharing ----
 
     /// The groups the caller is in.
@@ -798,6 +804,36 @@ impl Client {
     /// One model call. Can take minutes; run it off the UI thread.
     pub fn ai_turn(&self, req: &TurnRequest) -> Result<TurnReply> {
         self.call(Method::POST, "/ai/turn", req)
+    }
+    /// The same call on servers with `AiStatus::streaming`: hands the
+    /// answer's text to `on_text` as it is written. `on_text` returns false
+    /// to hang up; the reply is then `None`.
+    pub fn ai_turn_stream(
+        &self,
+        req: &TurnRequest,
+        on_text: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<Option<TurnReply>> {
+        let res = check(self.send(self.req(Method::POST, "/ai/turn/stream").json(req))?)?;
+        let mut r = BufReader::new(res.take(MAX_REPLY));
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            if r.read_until(b'\n', &mut line)? == 0 {
+                return Err(ClientError::Protocol("the answer was cut off".into()));
+            }
+            let ev = serde_json::from_slice(&line)
+                .map_err(|_| ClientError::Protocol("the answer was cut off".into()))?;
+            match ev {
+                TurnEvent::Text { text } => {
+                    if !on_text(&text) {
+                        return Ok(None);
+                    }
+                }
+                TurnEvent::Done(r) => return Ok(Some(*r)),
+                TurnEvent::Error(e) => return Err(ClientError::Api(e)),
+                TurnEvent::Ping | TurnEvent::Other => {}
+            }
+        }
     }
     /// Confirms the signed-in user is 18 or older.
     pub fn ai_confirm_age(&self) -> Result<()> {

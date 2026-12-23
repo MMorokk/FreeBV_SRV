@@ -804,12 +804,14 @@ pub async fn delete_device_record(
         .run(move |c| {
             let gone = sdb::delete_record(c, &id, &rid)?;
             if gone {
+                db::queue_device_id(c, &id)?;
                 db::audit(c, Some(&uid), "device.record_delete", &id, &rid)?;
             }
             Ok(gone)
         })
         .await?;
     if gone {
+        st.index_wake.notify_one();
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(AppError::not_found())

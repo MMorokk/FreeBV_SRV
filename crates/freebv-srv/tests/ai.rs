@@ -6,10 +6,11 @@
 mod common;
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
 use common::T;
-use freebv_api::ai::{AiAdmin, AiStatus, LedgerEntry, LedgerKind, TurnReply};
+use freebv_api::ai::{AiAdmin, AiStatus, LedgerEntry, LedgerKind, TurnEvent, TurnReply};
 use freebv_api::device::{Device, DeviceFile, FileKind, Licence};
 use freebv_api::freebv_proto::{Note, Target};
 use freebv_api::submission::{Submission, SubmitRequest};
@@ -18,6 +19,64 @@ use freebv_api::BlobHash;
 use serde_json::{json, Value};
 
 type Seen = Arc<Mutex<Vec<(axum::http::HeaderMap, Value)>>>;
+
+/// `reply` the way the Messages API streams it, text in small pieces.
+fn sse(reply: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut ev = |v: Value| {
+        out.push(format!(
+            "event: {}\ndata: {v}\n\n",
+            v["type"].as_str().unwrap()
+        ))
+    };
+    let usage = &reply["usage"];
+    ev(json!({"type": "message_start", "message": {
+        "model": reply["model"], "content": [],
+        "usage": {"input_tokens": usage["input_tokens"], "output_tokens": 1}
+    }}));
+    for (i, b) in reply["content"].as_array().unwrap().iter().enumerate() {
+        ev(json!({"type": "content_block_start", "index": i,
+            "content_block": {"type": "text", "text": ""}}));
+        for piece in b["text"].as_str().unwrap().split_inclusive(' ') {
+            ev(json!({"type": "content_block_delta", "index": i,
+                "delta": {"type": "text_delta", "text": piece}}));
+        }
+        ev(json!({"type": "content_block_stop", "index": i}));
+    }
+    ev(json!({"type": "message_delta",
+        "delta": {"stop_reason": reply["stop_reason"]},
+        "usage": {"output_tokens": usage["output_tokens"]}}));
+    ev(json!({"type": "message_stop"}));
+    out
+}
+
+/// Serves `events` one by one, `gap` apart.
+fn events(events: Vec<String>, gap: Duration) -> axum::response::Response {
+    let s = futures::stream::unfold(events.into_iter(), move |mut it| async move {
+        let e = it.next()?;
+        tokio::time::sleep(gap).await;
+        Some((Ok::<_, std::io::Error>(e), it))
+    });
+    axum::http::Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(axum::body::Body::from_stream(s))
+        .unwrap()
+}
+
+/// A local Messages API that streams `ev`, `gap` between events.
+async fn slow_anthropic(ev: Vec<String>, gap: Duration) -> String {
+    let app = axum::Router::new().route(
+        "/v1/messages",
+        axum::routing::post(move || {
+            let ev = ev.clone();
+            async move { events(ev, gap) }
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    format!("http://{addr}/v1/messages")
+}
 
 /// A stand-in for the Messages API on a local port. Answers every call
 /// with `reply` and remembers what it was sent.
@@ -32,7 +91,7 @@ async fn fake_anthropic(reply: Value) -> (String, Seen) {
                 let reply = reply.clone();
                 async move {
                     s.lock().unwrap().push((h, body));
-                    axum::Json(reply)
+                    events(sse(&reply), Duration::ZERO)
                 }
             },
         ),
@@ -126,7 +185,7 @@ fn question(text: &str) -> Value {
     json!({
         "model": "",
         "messages": [{"role": "user", "content": [{"type": "text", "text": text}]}],
-        "tools": ["get_part", "mark", "not_a_freebv_tool"]
+        "tools": ["get_part", "search_community_notes", "mark", "not_a_freebv_tool"]
     })
 }
 
@@ -219,7 +278,11 @@ async fn a_turn_uses_freebvs_prompt_and_tools_and_costs_credits() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(tools, ["get_part", "mark"], "only FreeBV's, in its order");
+    assert_eq!(
+        tools,
+        ["get_part", "mark", "search_community_notes"],
+        "only FreeBV's, in its order"
+    );
 
     let v = admin_view(&s).await;
     assert!((v.spent_this_month_usd - 0.007).abs() < 1e-9);
@@ -453,24 +516,174 @@ async fn a_turn_the_app_gave_up_on_is_still_counted() {
     turn_on(&s).await;
     adult(&s, &s.ana).await;
     // An AI service that takes a moment to answer.
-    let app = axum::Router::new().route(
-        "/v1/messages",
-        axum::routing::post(|| async {
-            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-            axum::Json(answer())
-        }),
-    );
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = l.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-    s.t.state.ai.set_url(&format!("http://{addr}/v1/messages"));
+    let ev = sse(&answer());
+    let gap = Duration::from_millis(400) / ev.len() as u32;
+    s.t.state.ai.set_url(&slow_anthropic(ev, gap).await);
 
-    let gave_up = tokio::time::timeout(
-        std::time::Duration::from_millis(150),
-        ask(&s, &s.ana, question("a")),
-    )
-    .await;
+    let gave_up =
+        tokio::time::timeout(Duration::from_millis(150), ask(&s, &s.ana, question("a"))).await;
     assert!(gave_up.is_err());
-    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
     assert_eq!(status(&s, &s.ana).await.allowance_left, 993);
+}
+
+fn lines(body: &[u8]) -> Vec<TurnEvent> {
+    body.split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .map(|l| serde_json::from_slice(l).unwrap())
+        .collect()
+}
+
+async fn ask_live(s: &S, tok: &str, body: Value) -> common::Reply {
+    s.t.call(Method::POST, "/ai/turn/stream", Some(tok), Some(body))
+        .await
+}
+
+#[tokio::test]
+async fn live_answers_come_in_pieces_and_cost_the_same() {
+    let s = setup().await;
+    turn_on(&s).await;
+    // Refusals are ordinary errors, before anything streams.
+    let r = ask_live(&s, &s.ana, question("hi")).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    adult(&s, &s.ana).await;
+    assert!(status(&s, &s.ana).await.streaming);
+
+    let r = ask_live(&s, &s.ana, question("What does U7 do?")).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+    assert_eq!(r.headers["content-type"], "application/x-ndjson");
+    let ev = lines(&r.body);
+    let text: String = ev
+        .iter()
+        .filter_map(|e| match e {
+            TurnEvent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "U7 makes PP3V3.");
+    assert!(ev.len() > 3, "in pieces: {ev:?}");
+    let Some(TurnEvent::Done(done)) = ev.last() else {
+        panic!("{ev:?}");
+    };
+    assert_eq!(done.content[0]["text"], "U7 makes PP3V3.");
+    assert_eq!((done.credits, done.allowance_left), (7, 993));
+    assert_eq!(s.seen.lock().unwrap()[0].1["stream"], true);
+}
+
+#[tokio::test]
+async fn a_live_answer_that_breaks_off_says_so_and_costs_nothing() {
+    let s = setup().await;
+    turn_on(&s).await;
+    adult(&s, &s.ana).await;
+    let mut ev = sse(&answer());
+    ev.truncate(3);
+    ev.push(
+        "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\
+         \"message\":\"secret detail\"}}\n\n"
+            .into(),
+    );
+    s.t.state
+        .ai
+        .set_url(&slow_anthropic(ev, Duration::ZERO).await);
+    let r = ask_live(&s, &s.ana, question("a")).await;
+    let ev = lines(&r.body);
+    assert!(matches!(&ev[0], TurnEvent::Text { text } if text == "U7 "));
+    let Some(TurnEvent::Error(e)) = ev.last() else {
+        panic!("{ev:?}");
+    };
+    assert!(!e.message.contains("secret detail"));
+    assert_eq!(status(&s, &s.ana).await.allowance_left, 1000);
+}
+
+#[tokio::test]
+async fn hanging_up_on_a_live_answer_still_counts() {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let s = setup().await;
+    turn_on(&s).await;
+    adult(&s, &s.ana).await;
+    s.t.state
+        .ai
+        .set_url(&slow_anthropic(sse(&answer()), Duration::from_millis(40)).await);
+    let req = axum::http::Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/ai/turn/stream")
+        .header("authorization", format!("Bearer {}", s.ana))
+        .body(axum::body::Body::from(question("a").to_string()))
+        .unwrap();
+    let mut res = s.t.app.clone().oneshot(req).await.unwrap();
+    let first = res.body_mut().frame().await.unwrap().unwrap();
+    assert_eq!(
+        lines(first.data_ref().unwrap()),
+        [TurnEvent::Text { text: "U7 ".into() }]
+    );
+    drop(res);
+    // One turn at a time, also while nobody listens to it.
+    let r = ask_live(&s, &s.ana, question("b")).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if status(&s, &s.ana).await.allowance_left == 993 {
+            return;
+        }
+    }
+    panic!("not charged");
+}
+
+fn with_photos(n: usize) -> Value {
+    let mut q = question("What burnt?");
+    let c = q["messages"][0]["content"].as_array_mut().unwrap();
+    for _ in 0..n {
+        c.insert(
+            0,
+            json!({"type": "image", "source":
+                {"type": "base64", "media_type": "image/jpeg", "data": "UEhPVE8="}}),
+        );
+    }
+    q
+}
+
+#[tokio::test]
+async fn photos_only_where_the_admin_allows_them_and_never_stored() {
+    let s = setup().await;
+    turn_on(&s).await;
+    adult(&s, &s.ana).await;
+    assert_eq!(status(&s, &s.ana).await.max_photos, 0);
+    let r = ask(&s, &s.ana, with_photos(1)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    set(&s, json!({"max_photos": 2, "store_conversations": true})).await;
+    assert_eq!(status(&s, &s.ana).await.max_photos, 2);
+    let r = ask(&s, &s.ana, with_photos(2)).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+    let r = ask(&s, &s.ana, with_photos(3)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    {
+        let seen = s.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let sent = seen[0].1["messages"].to_string();
+        assert_eq!(sent.matches("UEhPVE8=").count(), 2);
+    }
+    let text: String = (s.t.state.db.conn().unwrap())
+        .query_row("SELECT text FROM ai_turns", [], |r| r.get(0))
+        .unwrap();
+    assert!(text.contains("[photo]") && text.contains("What burnt?"));
+    assert!(!text.contains("UEhPVE8="));
+    // Over the limit an admin may set.
+    let mut v = serde_json::to_value(admin_view(&s).await.settings).unwrap();
+    v["max_photos"] = json!(21);
+    let r =
+        s.t.call(Method::PUT, "/admin/ai", Some(&s.admin), Some(v))
+            .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn huge_turns_are_refused() {
+    let s = setup().await;
+    turn_on(&s).await;
+    adult(&s, &s.ana).await;
+    let r = ask(&s, &s.ana, question(&"x".repeat(9 << 20))).await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
+    // And the turn slot is free again.
+    assert_eq!(ask(&s, &s.ana, question("a")).await.status, StatusCode::OK);
 }

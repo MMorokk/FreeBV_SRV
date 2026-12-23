@@ -8,6 +8,7 @@ use axum::http::{Method, StatusCode};
 use common::T;
 use freebv_api::device::{Device, DeviceFile, DeviceInfo, FileKind, Licence, Visibility};
 use freebv_api::freebv_proto::{Note, Photo, Target};
+use freebv_api::search::{NoteHit, NoteResults};
 use freebv_api::submission::{
     DeviceRecords, Submission, SubmissionList, SubmissionState, SubmitRequest,
 };
@@ -656,4 +657,102 @@ async fn a_review_only_counts_for_the_version_that_was_read() {
         )
         .await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+}
+
+// ---- community notes search ------------------------------------------------
+
+async fn notes(t: &T, tok: Option<&str>, q: &str) -> Vec<NoteHit> {
+    while freebv_srv::jobs::index_pending(&t.state, 8).await.unwrap() > 0 {}
+    let r = t.get(&format!("/search/notes?{q}"), tok).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+    serde_json::from_slice::<NoteResults>(&r.body)
+        .unwrap()
+        .notes
+}
+
+#[tokio::test]
+async fn community_notes_are_found_once_public_and_only_while_public() {
+    let s = setup().await;
+    let t = &s.t;
+    stage_all(&s).await;
+    // Notes ana syncs for herself never show up, not even to her.
+    let mine = SyncItem {
+        board: BlobHash::of(BOARD),
+        record: SyncRecord::Note(Note::new(Target::part("C7020"), "my secret C7020 trick")),
+    };
+    let r = t
+        .call(
+            Method::POST,
+            "/sync",
+            Some(&s.ana),
+            Some(json!({"items": [mine]})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+    assert!(notes(t, Some(&s.ana), "q=c7020").await.is_empty());
+
+    // Nor do notes still waiting for review.
+    let item = note_item(true);
+    let sub = submit_ok(t, &s.ana, &request(vec![item.clone()])).await;
+    assert!(notes(t, Some(&s.moder), "q=c7020").await.is_empty());
+
+    let r = review(t, &s.moder, &sub.id.to_string(), "approve", "").await;
+    let dev = r.json()["published"].as_str().unwrap().to_owned();
+    let hits = notes(t, Some(&s.bob), "q=why+does+C7020+short").await;
+    assert_eq!(hits.len(), 1);
+    let h = &hits[0];
+    assert_eq!(h.text, "C7020 shorts to ground #replaced");
+    assert_eq!((h.author.as_str(), h.photos), ("ana", 1));
+    assert_eq!(h.device_name, "MacBook A2338");
+    assert_eq!(h.board_number, "820-02020");
+    assert_eq!(h.target.label(), "PP3V3_S5");
+    assert!(!h.same_board);
+    let board = BlobHash::of(BOARD);
+    let hits = notes(t, Some(&s.bob), &format!("board={board}&board_only=true")).await;
+    assert!(hits.len() == 1 && hits[0].same_board);
+    let other = BlobHash::of(b"another board");
+    let q = format!("q=c7020&board={other}&board_only=true");
+    assert!(notes(t, Some(&s.bob), &q).await.is_empty());
+
+    // Not signed in, on a server people must sign in to.
+    let r = t.get("/search/notes?q=c7020", None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+
+    // The device goes private: its notes go at once, for everyone, even
+    // before the index catches up.
+    for v in ["private", "unlisted"] {
+        {
+            let c = t.state.db.conn().unwrap();
+            c.execute("UPDATE devices SET visibility = ?1", [v])
+                .unwrap();
+            freebv_srv::db::queue_device_id(&c, &dev).unwrap();
+        }
+        let r = t.get("/search/notes?q=c7020", Some(&s.bob)).await;
+        assert_eq!(r.json()["notes"], json!([]), "{v}, index behind");
+        for who in [&s.ana, &s.bob, &s.admin] {
+            assert!(notes(t, Some(who), "q=c7020").await.is_empty(), "{v}");
+        }
+    }
+    let direct = t.state.search.notes("c7020", None, false, 10).unwrap();
+    assert!(direct.is_empty(), "not in the index either");
+}
+
+#[tokio::test]
+async fn a_removed_community_note_is_not_found() {
+    let s = setup().await;
+    let t = &s.t;
+    stage_all(&s).await;
+    let item = note_item(false);
+    let sub = submit_ok(t, &s.ana, &request(vec![item.clone()])).await;
+    let r = review(t, &s.moder, &sub.id.to_string(), "approve", "").await;
+    let dev = r.json()["published"].as_str().unwrap().to_owned();
+    assert_eq!(notes(t, Some(&s.bob), "q=c7020").await.len(), 1);
+    let path = format!("/devices/{dev}/records/{}", item.record.id());
+    let r = t.call(Method::DELETE, &path, Some(&s.moder), None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let r = t.get("/search/notes?q=c7020", Some(&s.bob)).await;
+    assert_eq!(r.json()["notes"], json!([]));
+    assert!(notes(t, Some(&s.bob), "q=c7020").await.is_empty());
+    let direct = t.state.search.notes("c7020", None, false, 10).unwrap();
+    assert!(direct.is_empty());
 }

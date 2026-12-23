@@ -67,11 +67,16 @@ pub async fn info(State(st): State<AppState>) -> AppResult<Json<ServerInfo>> {
         } else {
             Vec::new()
         },
-        features: ["s3", "zstd", "submissions"]
-            .into_iter()
-            .chain(ai.then_some("ai"))
-            .map(str::to_owned)
-            .collect(),
+        features: [
+            "s3",
+            "zstd",
+            "submissions",
+            freebv_api::search::NOTES_FEATURE,
+        ]
+        .into_iter()
+        .chain(ai.then_some("ai"))
+        .map(str::to_owned)
+        .collect(),
         plugins,
         stats,
     }))
